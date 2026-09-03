@@ -6,6 +6,8 @@ import { OCR_PROCESSING_QUEUE } from '../../../../shared/common/ocr-enums.js';
 import { S3Service } from '../../../../shared/infrastructure/aws/s3.service.js';
 import { TextractService } from '../../../../shared/infrastructure/aws/textract.service.js';
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
+import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
+import TransactionEntity from '../../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { PdfSplitterService } from '../../../../shared/utils/pdf-splitter.service.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
@@ -18,6 +20,8 @@ describe('BatchUploadProcessor', () => {
   let mockPdfSplitterService: any;
   let mockOcrQueue: any;
   let mockDocRepo: any;
+  let mockReqRepo: any;
+  let mockTxRepo: any;
 
   beforeEach(async () => {
     mockS3Service = {
@@ -60,6 +64,22 @@ describe('BatchUploadProcessor', () => {
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
 
+    mockReqRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: 'req-1',
+        name: 'Requirement 1',
+        fileNameFormat: '{applicant_name}_{requirement_name}_{date}',
+      }),
+    };
+
+    mockTxRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: 'tx-100',
+        transactionNumber: 'TXN-100',
+        user: { firstName: 'Juan', lastName: 'Dela Cruz' },
+      }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         BatchUploadProcessor,
@@ -69,6 +89,8 @@ describe('BatchUploadProcessor', () => {
         { provide: PdfSplitterService, useValue: mockPdfSplitterService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
+        { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
+        { provide: getRepositoryToken(TransactionEntity), useValue: mockTxRepo },
       ],
     }).compile();
 
@@ -84,7 +106,7 @@ describe('BatchUploadProcessor', () => {
   });
 
   describe('process', () => {
-    it('should split composite PDF into separate documents and enqueue each for OCR', async () => {
+    it('should split composite PDF into separate documents, format filenames and enqueue each for OCR', async () => {
       const mockJob = {
         data: {
           transactionId: 'tx-100',
@@ -129,7 +151,7 @@ describe('BatchUploadProcessor', () => {
         'parent-doc-123',
         expect.objectContaining({
           ocrProcessed: true,
-          ocrProcessFailedReason: expect.stringContaining('Composite OCR processing failed'),
+          ocrProcessFailedReason: 'S3 download network error',
           notes: 'OCR - Failed',
         }),
       );

@@ -11,6 +11,7 @@ export interface OcrJobData {
   fileSize: number;
   fileType: string;
   requirementId?: string | null;
+  requirementName?: string | null;
   isReplacement?: boolean;
 }
 

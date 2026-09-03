@@ -3,13 +3,16 @@ import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Job, Queue } from 'bullmq';
-import { Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import { OCR_BATCH_QUEUE, OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
 import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
-import { ClassificationService } from '../../classification/services/classification.service.js';
+import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
+import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
+import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { PdfSplitterService } from '../../../shared/utils/pdf-splitter.service.js';
+import { ClassificationService } from '../../classification/services/classification.service.js';
 import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 
 @Processor(OCR_BATCH_QUEUE)
@@ -25,6 +28,10 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly ocrProcessingQueue: Queue<OcrJobData>,
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
+    @InjectRepository(RequirementEntity)
+    private readonly requirementRepo: Repository<RequirementEntity>,
+    @InjectRepository(TransactionEntity)
+    private readonly transactionRepo: Repository<TransactionEntity>,
   ) {
     super();
   }
@@ -75,14 +82,44 @@ export class BatchUploadProcessor extends WorkerHost {
       // 4. Split PDF into segments
       const splitPdfs = await this.pdfSplitterService.splitByPages(fileBuffer, splitGroups);
 
-      // 5. Upload segments and create child Document entities
+      // 5. Fetch transaction for filename formatting context
+      const transaction = await this.transactionRepo.findOne({
+        where: { id: transactionId, deletedDate: IsNull() },
+        relations: ['user'],
+      });
+
+      const applicantName = transaction?.user
+        ? `${transaction.user.firstName || ''}_${transaction.user.lastName || ''}`.trim().toLowerCase()
+        : 'applicant';
+
+      // 6. Upload segments and create child Document entities
       const createdDocuments: DocumentEntity[] = [];
 
       for (let i = 0; i < splitPdfs.length; i++) {
         const split = splitPdfs[i];
         const groupInfo = splitGroups[i];
-        const sanitizedLabel = split.label.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const splitKey = `transactions/${transactionId}/split_${sanitizedLabel}_${Date.now()}.pdf`;
+
+        // Fetch requirement to apply fileNameFormat if configured
+        let requirement: RequirementEntity | null = null;
+        if (groupInfo.requirementId) {
+          requirement = await this.requirementRepo.findOne({
+            where: { id: groupInfo.requirementId, deletedDate: IsNull() },
+          });
+        }
+
+        const formattedFileName = generateFileNameFromFormat(
+          requirement?.fileNameFormat,
+          {
+            applicantName,
+            transactionNumber: transaction?.transactionNumber || 'TXN',
+            requirementName: requirement?.name || split.label,
+            requirementCode: requirement?.requirementCode || 'REQ',
+            date: new Date().toISOString().split('T')[0],
+          },
+          `${split.label}.pdf`,
+        );
+
+        const splitKey = `transactions/${transactionId}/${formattedFileName}`;
 
         await this.s3Service.uploadFile(splitKey, split.buffer, 'application/pdf');
 
@@ -91,7 +128,7 @@ export class BatchUploadProcessor extends WorkerHost {
           category: 'REQUIREMENT',
           userId,
           fileSize: split.buffer.length,
-          originalFileName: `${split.label}.pdf`,
+          originalFileName: formattedFileName,
           transactionId,
           transactionServiceId: transactionServiceId || null,
           requirementId: groupInfo.requirementId,
@@ -107,7 +144,7 @@ export class BatchUploadProcessor extends WorkerHost {
         const savedDoc = await this.documentRepo.save(newDoc);
         createdDocuments.push(savedDoc);
 
-        // 6. Enqueue each split document into OCR processing queue
+        // 7. Enqueue each split document into OCR processing queue
         await this.ocrProcessingQueue.add(`ocr-job-${savedDoc.id}`, {
           documentId: savedDoc.id,
           transactionId,
@@ -115,39 +152,36 @@ export class BatchUploadProcessor extends WorkerHost {
           serviceId,
           userId,
           s3Key: splitKey,
-          fileName: savedDoc.originalFileName || `${split.label}.pdf`,
+          fileName: savedDoc.originalFileName || formattedFileName,
           fileSize: savedDoc.fileSize,
           fileType: 'application/pdf',
           requirementId: groupInfo.requirementId,
+          requirementName: split.label,
         });
       }
 
       this.logger.log(
-        `Successfully split composite PDF into ${createdDocuments.length} document(s) for transactionId=${transactionId}`,
+        `Batch upload processing complete: created ${createdDocuments.length} child documents from composite PDF`,
       );
 
       return {
         success: true,
         splitCount: createdDocuments.length,
-        documentIds: createdDocuments.map(d => d.id),
+        documentIds: createdDocuments.map((d) => d.id),
       };
     } catch (error: any) {
       this.logger.error(`Error processing batch upload: ${error.message}`, error.stack);
 
-      // Graceful error recovery: mark parent document as failed with reason so UI displays error and doesn't spin forever
+      // Gracefully persist failure info on the parent document so UI never hangs in "Processing"
       if (job.data.documentId) {
         try {
           await this.documentRepo.update(job.data.documentId, {
             ocrProcessed: true,
-            ocrProcessFailedReason: `Composite OCR processing failed: ${error.message}`,
+            ocrProcessFailedReason: error.message || 'Batch splitting failed',
             notes: 'OCR - Failed',
-            ocrProcessedDate: new Date(),
           });
-          this.logger.log(`Updated DocumentEntity ID: ${job.data.documentId} with failure status in DB`);
-        } catch (dbError: any) {
-          this.logger.error(
-            `Failed to update failure state for document ${job.data.documentId}: ${dbError.message}`,
-          );
+        } catch (dbErr: any) {
+          this.logger.error(`Failed to update parent document failure state: ${dbErr.message}`);
         }
       }
 

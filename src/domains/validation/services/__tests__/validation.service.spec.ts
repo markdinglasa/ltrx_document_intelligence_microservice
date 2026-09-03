@@ -15,6 +15,7 @@ describe('ValidationService', () => {
   beforeEach(async () => {
     mockDocRepo = {
       findOne: jest.fn(),
+      count: jest.fn().mockResolvedValue(0),
     };
 
     mockReqRepo = {
@@ -105,39 +106,75 @@ describe('ValidationService', () => {
   });
 
   describe('validateFile', () => {
-    it('should return valid=true when file complies with requirement settings', async () => {
+    it('should return valid=true when file complies with requirement settings in MB', async () => {
       mockReqRepo.findOne.mockResolvedValueOnce({
         id: 'req-1',
-        maxFileSize: 5000000,
+        maxFileSize: 10, // 10 MB
         acceptedFileTypes: 'pdf,jpg,png',
       });
 
-      const result = await service.validateFile('deed.pdf', 1024, 'application/pdf', 'req-1');
+      const result = await service.validateFile('deed.pdf', 5 * 1024 * 1024, 'application/pdf', 'req-1');
       expect(result.valid).toBe(true);
     });
 
-    it('should reject file when size exceeds maxFileSize', async () => {
+    it('should reject file when size exceeds maxFileSize in MB', async () => {
       mockReqRepo.findOne.mockResolvedValueOnce({
         id: 'req-1',
-        maxFileSize: 1000,
+        maxFileSize: 10, // 10 MB
         acceptedFileTypes: 'pdf,jpg,png',
       });
 
-      const result = await service.validateFile('large.pdf', 5000, 'application/pdf', 'req-1');
+      const result = await service.validateFile('large.pdf', 15 * 1024 * 1024, 'application/pdf', 'req-1');
       expect(result.valid).toBe(false);
-      expect(result.message).toContain('exceeds the maximum allowed size');
+      expect(result.message).toContain('10MB');
     });
 
     it('should reject file when extension is not accepted', async () => {
       mockReqRepo.findOne.mockResolvedValueOnce({
         id: 'req-1',
-        maxFileSize: 5000000,
+        maxFileSize: 10,
         acceptedFileTypes: 'pdf,jpg',
       });
 
       const result = await service.validateFile('file.exe', 1024, 'application/octet-stream', 'req-1');
       expect(result.valid).toBe(false);
-      expect(result.message).toContain('File type not accepted');
+      expect(result.message).toContain('Invalid file type');
+    });
+
+    it('should enforce maxFiles constraint when existing count reaches limit', async () => {
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: 'req-1',
+        maxFiles: 2,
+      });
+      mockDocRepo.count.mockResolvedValueOnce(2); // already 2 files exist
+
+      const result = await service.validateFile('another.pdf', 1024, 'application/pdf', 'req-1', 'srv-tx-1', 1);
+      expect(result.valid).toBe(false);
+      expect(result.message).toContain('maximum of 2 file(s)');
+    });
+  });
+
+  describe('validateGovernmentIdType', () => {
+    it('should pass when detected ID matches accepted government IDs', async () => {
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: 'req-id-1',
+        acceptedGovernmentIds: 'PASSPORT,DRIVERS_LICENSE,UMID,SSS',
+      });
+
+      const result = await service.validateGovernmentIdType('PASSPORT', 'req-id-1');
+      expect(result.valid).toBe(true);
+    });
+
+    it('should reject when detected ID does not match accepted government IDs', async () => {
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: 'req-id-1',
+        acceptedGovernmentIds: 'PASSPORT,DRIVERS_LICENSE,UMID',
+      });
+
+      const result = await service.validateGovernmentIdType('BARANGAY_ID', 'req-id-1');
+      expect(result.valid).toBe(false);
+      expect(result.message).toContain('BARANGAY_ID');
+      expect(result.message).toContain('PASSPORT,DRIVERS_LICENSE,UMID');
     });
   });
 

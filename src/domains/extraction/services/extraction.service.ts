@@ -1,10 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, Repository } from 'typeorm';
+import { In, IsNull, Repository } from 'typeorm';
 import { BedrockService } from '../../../shared/infrastructure/aws/bedrock.service.js';
 import ExtractedFieldEntity from '../../../shared/infrastructure/database/entities/extracted-field.entity.js';
+import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
-import { IExtractionService } from './extraction.service.abstract.js';
+import { ExtractedFieldItem, IExtractionService } from './extraction.service.abstract.js';
 
 @Injectable()
 export class ExtractionService extends IExtractionService {
@@ -16,18 +17,20 @@ export class ExtractionService extends IExtractionService {
     private readonly extractedFieldRepo: Repository<ExtractedFieldEntity>,
     @InjectRepository(RequirementMappingEntity)
     private readonly requirementMappingRepo: Repository<RequirementMappingEntity>,
+    @InjectRepository(RequirementEntity)
+    private readonly requirementRepo: Repository<RequirementEntity>,
   ) {
     super();
   }
 
   /**
-   * Extracts fields from OCR text based on requirement mappings.
+   * Extracts fields from OCR text based on requirement mappings, attaching isOptional metadata.
    */
   async extractFields(
     ocrText: string,
     requirementId: string,
     serviceId: string,
-  ): Promise<{ fieldName: string; value: string | null; confidence: number }[]> {
+  ): Promise<ExtractedFieldItem[]> {
     try {
       const mappings = await this.requirementMappingRepo.find({
         where: { sourceRequirementId: requirementId, serviceId: serviceId, deletedDate: IsNull() },
@@ -37,15 +40,47 @@ export class ExtractionService extends IExtractionService {
         return [];
       }
 
+      // Collect target requirement IDs to determine isOptional status
+      const targetReqIds = mappings.map((m) => m.targetRequirementId).filter(Boolean);
+      let targetReqMap = new Map<string, RequirementEntity>();
+
+      if (targetReqIds.length > 0) {
+        const targetReqs = await this.requirementRepo.find({
+          where: { id: In(targetReqIds), deletedDate: IsNull() },
+        });
+        targetReqMap = new Map(targetReqs.map((r) => [r.id, r]));
+      }
+
       const fieldNames = mappings.map((m) => m.targetFieldName).filter(Boolean);
 
       if (fieldNames.length === 0) {
         return [];
       }
 
-      // @ts-ignore - Assuming bedrock service has this defined
+      // Extract raw values from LLM / Bedrock
       const extracted = await this.bedrockService.extractFields(ocrText, fieldNames);
-      return extracted;
+
+      // Create a lookup from targetFieldName -> mapping -> targetRequirement
+      const mappingByFieldName = new Map<string, RequirementMappingEntity>();
+      for (const m of mappings) {
+        if (m.targetFieldName) {
+          mappingByFieldName.set(m.targetFieldName.toLowerCase(), m);
+        }
+      }
+
+      // Attach isOptional metadata to each extracted field
+      return (extracted || []).map((item) => {
+        const mapping = mappingByFieldName.get(item.fieldName.toLowerCase());
+        const targetReq = mapping ? targetReqMap.get(mapping.targetRequirementId) : undefined;
+        const isOptional = targetReq ? targetReq.isOptional : false;
+
+        return {
+          fieldName: item.fieldName,
+          value: item.value,
+          confidence: item.confidence,
+          isOptional,
+        };
+      });
     } catch (error: any) {
       this.logger.error(`Error extracting fields: ${error.message}`, error.stack);
       throw error;
@@ -54,10 +89,11 @@ export class ExtractionService extends IExtractionService {
 
   /**
    * Saves extracted fields to the database.
+   * If a field is configured as isOptional === true and no value was found, it skips creating the record.
    */
   async saveExtractedFields(
     documentId: string,
-    fields: { fieldName: string; value: string | null; confidence: number }[],
+    fields: ExtractedFieldItem[],
   ): Promise<ExtractedFieldEntity[]> {
     try {
       const validFields = (fields || []).filter(
@@ -69,7 +105,29 @@ export class ExtractionService extends IExtractionService {
         return [];
       }
 
-      const entitiesToSave = validFields.map((field) => {
+      // Filter out optional fields that have no extracted value
+      const fieldsToPersist = validFields.filter((field) => {
+        const hasValue =
+          field.value !== null &&
+          field.value !== undefined &&
+          typeof field.value === 'string' &&
+          field.value.trim().length > 0;
+
+        if (field.isOptional && !hasValue) {
+          this.logger.debug(
+            `Skipping optional field '${field.fieldName}' for documentId=${documentId} because no value was extracted.`,
+          );
+          return false;
+        }
+
+        return true;
+      });
+
+      if (fieldsToPersist.length === 0) {
+        return [];
+      }
+
+      const entitiesToSave = fieldsToPersist.map((field) => {
         const entity = this.extractedFieldRepo.create({
           documentId,
           fieldName: field.fieldName.trim(),

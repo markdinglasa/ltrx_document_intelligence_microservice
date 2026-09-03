@@ -4,6 +4,7 @@ export interface ExtractedFieldItem {
   fieldName: string;
   value: string | null;
   confidence: number;
+  isOptional?: boolean;
 }
 
 export abstract class IExtractionService {
@@ -14,7 +15,7 @@ export abstract class IExtractionService {
     serviceId: string,
   ): Promise<ExtractedFieldItem[]>;
 
-  /** Saves extracted fields to the database. */
+  /** Saves extracted fields to the database, skipping optional fields when value is not found. */
   abstract saveExtractedFields(
     documentId: string,
     fields: ExtractedFieldItem[],

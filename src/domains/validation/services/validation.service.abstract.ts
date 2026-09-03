@@ -1,9 +1,17 @@
 export abstract class IValidationService {
-  /** Validates file size and type against requirement config. */
+  /** Validates file size (MB), accepted file types, and max files against requirement config. */
   abstract validateFile(
     fileName: string,
     fileSize: number,
     fileType: string,
+    requirementId: string,
+    transactionServiceId?: string | null,
+    incomingFileCount?: number,
+  ): Promise<{ valid: boolean; message?: string }>;
+
+  /** Validates detected government ID type against requirement.acceptedGovernmentIds. */
+  abstract validateGovernmentIdType(
+    detectedIdType: string,
     requirementId: string,
   ): Promise<{ valid: boolean; message?: string }>;
 

@@ -23,13 +23,15 @@ export class ValidationService extends IValidationService {
   }
 
   /**
-   * Validates file size and type against requirement config.
+   * Validates file size (MB), accepted file types, and max files against requirement config.
    */
   async validateFile(
     fileName: string,
     fileSize: number,
     fileType: string,
     requirementId: string,
+    transactionServiceId?: string | null,
+    incomingFileCount = 1,
   ): Promise<{ valid: boolean; message?: string }> {
     try {
       const requirement = await this.requirementRepository.findOne({
@@ -40,23 +42,54 @@ export class ValidationService extends IValidationService {
         return { valid: false, message: 'Requirement not found' };
       }
 
-      if (requirement.maxFileSize && fileSize > requirement.maxFileSize) {
-        return {
-          valid: false,
-          message: `File size exceeds the maximum allowed size of ${requirement.maxFileSize} bytes`,
-        };
+      // 1. Validate max file count
+      if (requirement.maxFiles && transactionServiceId) {
+        const existingCount = await this.documentRepository.count({
+          where: {
+            requirementId: requirement.id,
+            transactionServiceId,
+            deletedDate: IsNull(),
+          },
+        });
+        const totalAfterUpload = existingCount + incomingFileCount;
+        if (totalAfterUpload > requirement.maxFiles) {
+          return {
+            valid: false,
+            message: `Upload would exceed the maximum of ${requirement.maxFiles} file(s). Currently ${existingCount} file(s), attempting to add ${incomingFileCount}.`,
+          };
+        }
       }
 
+      // 2. Validate max file size (MB converted to bytes)
+      if (requirement.maxFileSize) {
+        const maxSizeBytes = Number(requirement.maxFileSize) * 1024 * 1024;
+        if (fileSize > maxSizeBytes) {
+          return {
+            valid: false,
+            message: `File size exceeds the maximum allowed size of ${requirement.maxFileSize}MB`,
+          };
+        }
+      }
+
+      // 3. Validate accepted file types (check extension, MIME subtype, and full MIME)
       if (requirement.acceptedFileTypes) {
         const acceptedTypes = new Set(
           requirement.acceptedFileTypes.split(',').map((t: string) => t.trim().toLowerCase()),
         );
         const ext = fileName.split('.').pop()?.toLowerCase() || '';
+        const mimeSubtype = (fileType || '').split('/').pop()?.toLowerCase() || '';
+        const fullMime = (fileType || '').toLowerCase();
 
-        if (!acceptedTypes.has(ext) && !acceptedTypes.has(fileType.toLowerCase())) {
+        const isAccepted =
+          acceptedTypes.has(ext) ||
+          acceptedTypes.has(`.${ext}`) ||
+          acceptedTypes.has(fullMime) ||
+          acceptedTypes.has(mimeSubtype);
+
+        if (!isAccepted) {
           return {
             valid: false,
-            message: `File type not accepted. Accepted types are: ${requirement.acceptedFileTypes}`,
+            message: `Invalid file type. Accepted types are: ${requirement.acceptedFileTypes}`,
           };
         }
       }
@@ -69,9 +102,50 @@ export class ValidationService extends IValidationService {
   }
 
   /**
+   * Validates detected government ID type against requirement.acceptedGovernmentIds.
+   */
+  async validateGovernmentIdType(
+    detectedIdType: string,
+    requirementId: string,
+  ): Promise<{ valid: boolean; message?: string }> {
+    try {
+      if (!detectedIdType || !requirementId) {
+        return { valid: true };
+      }
+
+      const requirement = await this.requirementRepository.findOne({
+        where: { id: requirementId, deletedDate: IsNull() },
+      });
+
+      if (!requirement || !requirement.acceptedGovernmentIds) {
+        return { valid: true };
+      }
+
+      const allowedIds = new Set(
+        requirement.acceptedGovernmentIds
+          .split(',')
+          .map((id) => id.trim().toLowerCase().replace(/[\s_-]+/g, '')),
+      );
+
+      const normalizedDetected = detectedIdType.trim().toLowerCase().replace(/[\s_-]+/g, '');
+
+      if (!allowedIds.has(normalizedDetected)) {
+        return {
+          valid: false,
+          message: `Government ID type '${detectedIdType}' is not accepted. Accepted IDs: ${requirement.acceptedGovernmentIds}`,
+        };
+      }
+
+      return { valid: true };
+    } catch (error: any) {
+      this.logger.error(`Error validating government ID: ${error.message}`, error.stack);
+      throw error;
+    }
+  }
+
+  /**
    * Checks if a file or requirement is a duplicate for a transaction.
    */
-  // SONARQUBE ISSUE - Refactor this function to reduce its Cognitive Complexity from 24 to the 15 allowed. [+10 locations]sonarqube
   async checkDuplicate(
     fileName: string,
     fileSize: number,
