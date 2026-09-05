@@ -3,8 +3,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
 import { BedrockService } from '../../../shared/infrastructure/aws/bedrock.service.js';
 import ExtractedFieldEntity from '../../../shared/infrastructure/database/entities/extracted-field.entity.js';
-import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
+import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import { ExtractedFieldItem, IExtractionService } from './extraction.service.abstract.js';
 
 @Injectable()
@@ -51,7 +51,7 @@ export class ExtractionService extends IExtractionService {
         targetReqMap = new Map(targetReqs.map((r) => [r.id, r]));
       }
 
-      const fieldNames = mappings.map((m) => m.targetFieldName).filter(Boolean);
+      const fieldNames = mappings.map((m) => m.sourceFieldName).filter(Boolean);
 
       if (fieldNames.length === 0) {
         return [];
@@ -63,8 +63,8 @@ export class ExtractionService extends IExtractionService {
       // Create a lookup from targetFieldName -> mapping -> targetRequirement
       const mappingByFieldName = new Map<string, RequirementMappingEntity>();
       for (const m of mappings) {
-        if (m.targetFieldName) {
-          mappingByFieldName.set(m.targetFieldName.toLowerCase(), m);
+        if (m.sourceFieldName) {
+          mappingByFieldName.set(m.sourceFieldName.toLowerCase(), m);
         }
       }
 
