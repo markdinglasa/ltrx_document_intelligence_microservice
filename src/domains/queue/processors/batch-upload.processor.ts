@@ -9,8 +9,8 @@ import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
-import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
+import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { PdfSplitterService } from '../../../shared/utils/pdf-splitter.service.js';
 import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
@@ -29,6 +29,8 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly classificationAuditService: ClassificationAuditService,
     @InjectQueue(OCR_PROCESSING_QUEUE)
     private readonly ocrProcessingQueue: Queue<OcrJobData>,
+    @InjectQueue('notify_single_queue')
+    private readonly notificationQueue: Queue,
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
     @InjectRepository(RequirementEntity)
@@ -41,8 +43,16 @@ export class BatchUploadProcessor extends WorkerHost {
     super();
   }
 
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 46 to the 15 allowed. [+27 locations]sonarqube(typescript:S3776)
   async process(job: Job<BatchUploadJobData>): Promise<any> {
-    const { transactionId, transactionServiceId, serviceId: initialServiceId, userId, s3Key, fileName } = job.data;
+    const {
+      transactionId,
+      transactionServiceId,
+      serviceId: initialServiceId,
+      userId,
+      s3Key,
+      fileName,
+    } = job.data;
     this.logger.log(
       `Processing composite batch upload for transactionId=${transactionId}, transactionServiceId=${transactionServiceId}, file=${fileName}`,
     );
@@ -99,7 +109,9 @@ export class BatchUploadProcessor extends WorkerHost {
         ? `${transaction.user.firstName || ''} ${transaction.user.lastName || ''}`.trim()
         : '';
       const applicantName = transaction?.user
-        ? `${transaction.user.firstName || ''}_${transaction.user.lastName || ''}`.trim().toLowerCase()
+        ? `${transaction.user.firstName || ''}_${transaction.user.lastName || ''}`
+            .trim()
+            .toLowerCase()
         : 'applicant';
 
       // 4. Classify pages into requirement groups with transaction context
@@ -129,6 +141,19 @@ export class BatchUploadProcessor extends WorkerHost {
 
       // 6. Upload segments and create child Document entities
       const createdDocuments: DocumentEntity[] = [];
+
+      let expectedRequirementName: string | null = null;
+      if ((job.data as unknown as { requirementId?: string })?.requirementId) {
+        const expectedReq = await this.requirementRepo.findOne({
+          where: {
+            id: (job.data as unknown as { requirementId?: string })?.requirementId,
+            deletedDate: IsNull(),
+          },
+        });
+        if (expectedReq) {
+          expectedRequirementName = expectedReq.name;
+        }
+      }
 
       for (let i = 0; i < splitPdfs.length; i++) {
         const split = splitPdfs[i];
@@ -165,6 +190,46 @@ export class BatchUploadProcessor extends WorkerHost {
         let notes: string | null = null;
         let wasRerouted = false;
         let rerouteReason: string | null = null;
+
+        // Validation for Direct Uploads
+        if ((job.data as unknown as { requirementId?: string })?.requirementId) {
+          if (
+            groupInfo.requirementId ===
+            (job.data as unknown as { requirementId?: string })?.requirementId
+          ) {
+            notes = 'Direct Upload: Validation passed.';
+          } else if (groupInfo.requirementId) {
+            notes = `Validation Failed: Mismatched requirement. Expected '${expectedRequirementName || (job.data as unknown as { requirementId?: string })?.requirementId}', but AI classified as '${requirement?.name || groupInfo.requirementId}'. Auto-corrected to detected requirement.`;
+
+            // Emit WS Warning
+            await this.notificationQueue.add('mismatch_notification', {
+              triggerUserId: userId,
+              payload: {
+                userId,
+                type: 'DOCUMENT_MISMATCH_WARNING',
+                details: `You uploaded a ${requirement?.name || 'document'} to the ${expectedRequirementName || 'checklist'} requirement. We have automatically routed it to the correct checklist.`,
+                link: `/transactions/${transactionId}`,
+              },
+            });
+          } else {
+            finalCategory = 'OTHER_FILES';
+            finalRequirementId = null;
+            wasRerouted = true;
+            rerouteReason = `Validation Failed: Could not verify document as the expected requirement (${expectedRequirementName || (job.data as unknown as { requirementId?: string })?.requirementId}). Moved to Other Files.`;
+            notes = rerouteReason;
+
+            // Emit WS Warning
+            await this.notificationQueue.add('mismatch_notification', {
+              triggerUserId: userId,
+              payload: {
+                userId,
+                type: 'DOCUMENT_MISMATCH_WARNING',
+                details: `The document uploaded to ${expectedRequirementName || 'checklist'} could not be verified. It has been moved to Other Files.`,
+                link: `/transactions/${transactionId}`,
+              },
+            });
+          }
+        }
 
         // Enforce maxFiles validation: if requirement already reached its limit, route to Other Files
         // Exclude the parent composite document itself so it doesn't artificially count towards the limit!

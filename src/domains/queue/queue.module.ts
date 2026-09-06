@@ -23,6 +23,7 @@ import { OcrProcessor } from './processors/ocr.processor.js';
     BullModule.registerQueue(
       { name: OCR_PROCESSING_QUEUE },
       { name: OCR_BATCH_QUEUE },
+      { name: 'notify_single_queue' },
     ),
     TypeOrmModule.forFeature([
       DocumentEntity,

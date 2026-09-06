@@ -12,7 +12,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { MessagePattern, Payload } from '@nestjs/microservices';
-import { ApiOperation, ApiTags, ApiResponse } from '@nestjs/swagger';
+import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ProcessBatchDto } from '../dtos/process-batch.dto.js';
 import { ProcessCompositeBatchDto } from '../dtos/process-composite.dto.js';
 import { ProcessReplacementDto } from '../dtos/process-replacement.dto.js';
@@ -113,7 +113,10 @@ export class OcrController {
   async getStatusHttp(@Query('documentIds') documentIdsQuery?: string | string[]) {
     let documentIds: string[] = [];
     if (typeof documentIdsQuery === 'string') {
-      documentIds = documentIdsQuery.split(',').map((id) => id.trim()).filter(Boolean);
+      documentIds = documentIdsQuery
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean);
     } else if (Array.isArray(documentIdsQuery)) {
       documentIds = documentIdsQuery;
     }

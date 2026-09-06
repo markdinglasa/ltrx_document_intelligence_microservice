@@ -102,6 +102,7 @@ describe('BatchUploadProcessor', () => {
         { provide: PdfSplitterService, useValue: mockPdfSplitterService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
+        { provide: getQueueToken('notify_single_queue'), useValue: { add: jest.fn() } },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
         { provide: getRepositoryToken(TransactionEntity), useValue: mockTxRepo },
