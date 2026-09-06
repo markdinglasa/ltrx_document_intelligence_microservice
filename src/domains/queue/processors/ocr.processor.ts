@@ -252,6 +252,7 @@ export class OcrProcessor extends WorkerHost {
         const existingActiveCount = await this.documentRepo.count({
           where: {
             transactionId,
+            ...(transactionServiceId ? { transactionServiceId } : {}),
             requirementId: activeRequirementId,
             id: Not(documentId),
             deletedDate: IsNull(),

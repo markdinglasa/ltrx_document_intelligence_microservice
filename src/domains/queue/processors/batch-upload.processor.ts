@@ -173,6 +173,7 @@ export class BatchUploadProcessor extends WorkerHost {
           const currentCount = await this.documentRepo.count({
             where: {
               transactionId,
+              ...(transactionServiceId ? { transactionServiceId } : {}),
               requirementId: groupInfo.requirementId,
               id: job.data.documentId ? Not(job.data.documentId) : undefined,
               deletedDate: IsNull(),
