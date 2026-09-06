@@ -13,6 +13,8 @@ import { TextractService } from '../../../../shared/infrastructure/aws/textract.
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
 import OCRRequestHistoryEntity from '../../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
+import TransactionEntity from '../../../../shared/infrastructure/database/entities/transaction.entity.js';
+import TransactionServiceEntity from '../../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { ExtractionService } from '../../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../../validation/services/validation.service.js';
@@ -29,6 +31,8 @@ describe('OcrProcessor', () => {
   let mockDocRepo: any;
   let mockReqRepo: any;
   let mockOcrHistoryRepo: any;
+  let mockTxRepo: any;
+  let mockTxServiceRepo: any;
 
   const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
   const MOCK_TX_ID = '6A528C54-7827-48AC-AD78-5E064BEA959D';
@@ -91,6 +95,21 @@ describe('OcrProcessor', () => {
       save: jest.fn((entity) => Promise.resolve(entity)),
     };
 
+    mockTxRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: MOCK_TX_ID,
+        transactionNumber: 'TXN-100',
+        user: { firstName: 'Juan', lastName: 'Dela Cruz' },
+      }),
+    };
+
+    mockTxServiceRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: 'ts-1',
+        serviceId: MOCK_SERVICE_ID,
+      }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OcrProcessor,
@@ -103,6 +122,8 @@ describe('OcrProcessor', () => {
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
         { provide: getRepositoryToken(OCRRequestHistoryEntity), useValue: mockOcrHistoryRepo },
+        { provide: getRepositoryToken(TransactionEntity), useValue: mockTxRepo },
+        { provide: getRepositoryToken(TransactionServiceEntity), useValue: mockTxServiceRepo },
       ],
     }).compile();
 
@@ -146,6 +167,40 @@ describe('OcrProcessor', () => {
       expect(mockAuditTrailService.create).toHaveBeenCalledWith(expect.objectContaining({
         action: OCRAuditAction.EXTRACTION_COMPLETED,
       }));
+    });
+
+    it('should reconcile filename when extracted fields like titleNumber are present', async () => {
+      mockReqRepo.findOne.mockResolvedValue({
+        id: MOCK_REQ_ID,
+        name: 'CTC of Original Certificate of Title',
+        fileNameFormat: '{requirement_name}_{title_no}_{date}',
+      });
+
+      mockExtractionService.extractFields.mockResolvedValueOnce([
+        { field: 'Title No.', value: 'T-998877', confidence: 0.99 },
+      ]);
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          transactionServiceId: 'ts-1',
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/doc-1.pdf',
+          fileName: 'ctc_title.pdf',
+          requirementId: MOCK_REQ_ID,
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(true);
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        MOCK_DOC_ID,
+        expect.objectContaining({
+          originalFileName: expect.stringMatching(/^ctc_of_original_certificate_of_title_t-998877_/i),
+        }),
+      );
     });
   });
 

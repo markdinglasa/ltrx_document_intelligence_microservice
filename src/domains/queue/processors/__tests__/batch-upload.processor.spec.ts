@@ -8,6 +8,7 @@ import { TextractService } from '../../../../shared/infrastructure/aws/textract.
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
 import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionEntity from '../../../../shared/infrastructure/database/entities/transaction.entity.js';
+import TransactionServiceEntity from '../../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { PdfSplitterService } from '../../../../shared/utils/pdf-splitter.service.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
@@ -22,6 +23,7 @@ describe('BatchUploadProcessor', () => {
   let mockDocRepo: any;
   let mockReqRepo: any;
   let mockTxRepo: any;
+  let mockTxServiceRepo: any;
 
   beforeEach(async () => {
     mockS3Service = {
@@ -81,6 +83,10 @@ describe('BatchUploadProcessor', () => {
       }),
     };
 
+    mockTxServiceRepo = {
+      findOne: jest.fn().mockResolvedValue(null),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         BatchUploadProcessor,
@@ -92,6 +98,7 @@ describe('BatchUploadProcessor', () => {
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
         { provide: getRepositoryToken(TransactionEntity), useValue: mockTxRepo },
+        { provide: getRepositoryToken(TransactionServiceEntity), useValue: mockTxServiceRepo },
       ],
     }).compile();
 

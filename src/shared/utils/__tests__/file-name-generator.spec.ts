@@ -44,4 +44,35 @@ describe('generateFileNameFromFormat', () => {
     expect(result).not.toContain('&');
     expect(result.endsWith('.jpeg')).toBe(true);
   });
+
+  it('should not contain literal "unknown" when title number or OCR variables are omitted', () => {
+    const format = '{Document Name}_{Title Number}';
+    const result = generateFileNameFromFormat(
+      format,
+      {
+        documentName: 'CTC of Original Certificate of Title',
+      },
+      'split_doc.pdf',
+    );
+
+    expect(result).not.toContain('unknown');
+    expect(result).toContain('ctc_of_original_certificate_of_title');
+    expect(result.endsWith('.pdf')).toBe(true);
+  });
+
+  it('should include title number when populated', () => {
+    const format = '{Document Name}_{Title Number}';
+    const result = generateFileNameFromFormat(
+      format,
+      {
+        documentName: 'CTC of Original Certificate of Title',
+        titleNumber: '046-20260001',
+      },
+      'split_doc.pdf',
+    );
+
+    expect(result).toContain('ctc_of_original_certificate_of_title');
+    expect(result).toContain('046-20260001');
+    expect(result.endsWith('.pdf')).toBe(true);
+  });
 });

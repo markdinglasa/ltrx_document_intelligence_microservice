@@ -41,6 +41,7 @@ export const ALLOWED_FILENAME_VARIABLES = [
   'document name',
   'document identifier',
   'title number',
+  'title no',
   'aprn',
   'tin',
   'notarization date',
@@ -59,8 +60,8 @@ function buildReplacements(
 ): Record<string, string> {
   const now = new Date();
   const values: Record<string, string> = {
-    'applicant name': context.applicantName || 'unknown',
-    'applicant id': context.applicantId || 'unknown',
+    'applicant name': context.applicantName || 'applicant name',
+    'applicant id': context.applicantId || 'applicant id',
     'document type': context.documentType || 'document',
     'requirement code': context.requirementCode || 'REQ',
     'requirement name': context.requirementName || 'requirement',
@@ -69,19 +70,20 @@ function buildReplacements(
     date: context.date || now.toISOString().split('T')[0], // YYYY-MM-DD
     timestamp: context.timestamp || now.getTime().toString(),
     'original name': context.originalFileName || originalNameWithoutExt,
-    'document name': context.documentName || 'document',
-    'document identifier': context.documentIdentifier || 'unknown',
-    'title number': context.titleNumber || 'unknown',
-    aprn: context.aprn || 'unknown',
-    tin: context.tin || 'unknown',
-    'notarization date': context.notarizationDate || 'unknown',
-    "owner's name": context.ownerName || 'unknown',
-    'or number': context.orNumber || 'unknown',
-    'id name': context.idName || 'unknown',
-    'id number': context.idNumber || 'unknown',
-    "requestor's name": context.requestorName || 'unknown',
-    "buyer's name": context.buyerName || 'unknown',
-    name: context.name || 'unknown',
+    'document name': context.documentName || 'document name',
+    'document identifier': context.documentIdentifier || 'identifier',
+    'title number': context.titleNumber || '',
+    'title no': context.titleNumber || '',
+    aprn: context.aprn || '',
+    tin: context.tin || '',
+    'notarization date': context.notarizationDate || '',
+    "owner's name": context.ownerName || '',
+    'or number': context.orNumber || '',
+    'id name': context.idName || '',
+    'id number': context.idNumber || '',
+    "requestor's name": context.requestorName || '',
+    "buyer's name": context.buyerName || '',
+    name: context.name || '',
   };
 
   const replacements: Record<string, string> = {};
@@ -116,6 +118,11 @@ export function generateFileNameFromFormat(
   });
 
   fileName = sanitizeFileName(fileName);
+  if (!fileName || fileName.trim() === '') {
+    fileName = sanitizeFileName(
+      context.documentName || context.requirementName || originalNameWithoutExt,
+    );
+  }
   const uniqueSuffix = randomUUID().slice(0, 8);
   fileName = `${fileName}_${uniqueSuffix}`;
 

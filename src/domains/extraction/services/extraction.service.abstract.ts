@@ -12,7 +12,7 @@ export abstract class IExtractionService {
   abstract extractFields(
     ocrText: string,
     requirementId: string,
-    serviceId: string,
+    serviceId?: string | null,
   ): Promise<ExtractedFieldItem[]>;
 
   /** Saves extracted fields to the database, skipping optional fields when value is not found. */

@@ -293,12 +293,16 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
       const responseJson = await this._invokeModel(prompt);
       if (responseJson?.fields && Array.isArray(responseJson.fields)) {
         return responseJson.fields
-          .map((f: any) => ({
-            fieldName: String(f.fieldName || f.field || f.name || '').trim(),
-            value: f.value === undefined ? null : isNullOrUndefined(f),
-            confidence: typeof f.confidence === 'number' ? Number(f.confidence) : 0.85,
-          }))
-          .filter((f: { fieldName: string }) => f.fieldName.length > 0);
+          .map((f: any) => {
+            const name = String(f.fieldName || f.field || f.name || '').trim();
+            return {
+              field: name,
+              fieldName: name,
+              value: f.value === undefined ? null : isNullOrUndefined(f),
+              confidence: typeof f.confidence === 'number' ? Number(f.confidence) : 0.85,
+            };
+          })
+          .filter((f: { field: string; fieldName: string }) => f.field.length > 0);
       }
       return [];
     } catch (error) {

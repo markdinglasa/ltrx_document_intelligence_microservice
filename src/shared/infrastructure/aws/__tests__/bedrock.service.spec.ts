@@ -265,8 +265,18 @@ describe('BedrockService', () => {
       ]);
 
       expect(result).toHaveLength(4);
-      expect(result[0]).toEqual({ fieldName: 'Title No.', value: 'T-123456', confidence: 0.98 });
-      expect(result[3]).toEqual({ fieldName: 'Unit No.', value: null, confidence: 0 });
+      expect(result[0]).toEqual({
+        field: 'Title No.',
+        fieldName: 'Title No.',
+        value: 'T-123456',
+        confidence: 0.98,
+      });
+      expect(result[3]).toEqual({
+        field: 'Unit No.',
+        fieldName: 'Unit No.',
+        value: null,
+        confidence: 0,
+      });
     });
   });
 });

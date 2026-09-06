@@ -10,6 +10,7 @@ import { TextractService } from '../../../shared/infrastructure/aws/textract.ser
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
+import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { PdfSplitterService } from '../../../shared/utils/pdf-splitter.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
@@ -32,15 +33,35 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly requirementRepo: Repository<RequirementEntity>,
     @InjectRepository(TransactionEntity)
     private readonly transactionRepo: Repository<TransactionEntity>,
+    @InjectRepository(TransactionServiceEntity)
+    private readonly transactionServiceRepo: Repository<TransactionServiceEntity>,
   ) {
     super();
   }
 
   async process(job: Job<BatchUploadJobData>): Promise<any> {
-    const { transactionId, transactionServiceId, serviceId, userId, s3Key, fileName } = job.data;
+    const { transactionId, transactionServiceId, serviceId: initialServiceId, userId, s3Key, fileName } = job.data;
     this.logger.log(
       `Processing composite batch upload for transactionId=${transactionId}, transactionServiceId=${transactionServiceId}, file=${fileName}`,
     );
+
+    let resolvedServiceId = initialServiceId || null;
+    if (!resolvedServiceId && transactionServiceId) {
+      const txService = await this.transactionServiceRepo.findOne({
+        where: { id: transactionServiceId, deletedDate: IsNull() },
+      });
+      if (txService?.serviceId) {
+        resolvedServiceId = txService.serviceId;
+      }
+    }
+    if (!resolvedServiceId && transactionId) {
+      const txService = await this.transactionServiceRepo.findOne({
+        where: { transactionId, deletedDate: IsNull() },
+      });
+      if (txService?.serviceId) {
+        resolvedServiceId = txService.serviceId;
+      }
+    }
 
     try {
       // 1. Download composite PDF from S3
@@ -82,7 +103,7 @@ export class BatchUploadProcessor extends WorkerHost {
       // 4. Classify pages into requirement groups with transaction context
       const groups = await this.classificationService.classifyMultiPageDocument(
         pageTexts,
-        serviceId || '',
+        resolvedServiceId || '',
         {
           buyerName: buyerFullName || undefined,
           applicantName: buyerFullName || undefined,
@@ -122,6 +143,8 @@ export class BatchUploadProcessor extends WorkerHost {
             transactionNumber: transaction?.transactionNumber || 'TXN',
             requirementName: requirement?.name || split.label,
             requirementCode: requirement?.requirementCode || 'REQ',
+            documentName: requirement?.name || split.label,
+            documentIdentifier: split.label,
             date: new Date().toISOString().split('T')[0],
           },
           `${split.label}.pdf`,
@@ -183,7 +206,7 @@ export class BatchUploadProcessor extends WorkerHost {
           documentId: savedDoc.id,
           transactionId,
           transactionServiceId: transactionServiceId || null,
-          serviceId,
+          serviceId: resolvedServiceId || null,
           userId,
           s3Key: splitKey,
           fileName: savedDoc.originalFileName || formattedFileName,

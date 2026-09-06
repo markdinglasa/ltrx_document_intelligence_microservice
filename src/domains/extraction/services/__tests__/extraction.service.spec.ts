@@ -38,6 +38,7 @@ describe('ExtractionService', () => {
 
     mockReqRepo = {
       find: jest.fn(),
+      findOne: jest.fn().mockResolvedValue(null),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -106,6 +107,33 @@ describe('ExtractionService', () => {
         "Buyer's Name",
         'Unit No./PBL',
       ]);
+    });
+
+    it('should fall back to default requirement fields when no database mappings are configured', async () => {
+      mockReqMappingRepo.find.mockResolvedValueOnce([]);
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: MOCK_REQ_DOAS,
+        code: 'TTR-REQ-001',
+        name: 'CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title',
+      });
+      mockBedrockService.extractFields.mockResolvedValueOnce([
+        { field: 'Title No.', value: '123-45678', confidence: 0.98 },
+        { field: 'RD Location', value: 'Quezon City', confidence: 0.92 },
+      ]);
+
+      const result = await service.extractFields('CERTIFICATE OF TITLE...', MOCK_REQ_DOAS, null);
+
+      expect(mockBedrockService.extractFields).toHaveBeenCalledWith(
+        'CERTIFICATE OF TITLE...',
+        expect.arrayContaining(['Title No.', 'RD Location']),
+      );
+      expect(result).toHaveLength(2);
+      expect(result[0]).toEqual({
+        field: 'Title No.',
+        value: '123-45678',
+        confidence: 0.98,
+        isOptional: false,
+      });
     });
 
     it('should return empty array when requirementId or serviceId is invalid GUID', async () => {

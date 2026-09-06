@@ -30,38 +30,72 @@ export class ExtractionService extends IExtractionService {
   async extractFields(
     ocrText: string,
     requirementId: string,
-    serviceId: string,
+    serviceId?: string | null,
   ): Promise<ExtractedFieldItem[]> {
     try {
-      if (!isValidGuid(requirementId) || !isValidGuid(serviceId)) {
+      if (!isValidGuid(requirementId)) {
         this.logger.warn(
-          `Skipping field extraction: invalid GUID requirementId='${requirementId}' or serviceId='${serviceId}'`,
+          `Skipping field extraction: invalid GUID requirementId='${requirementId}'`,
         );
         return [];
       }
 
-      const mappings = await this.requirementMappingRepo.find({
-        where: { sourceRequirementId: requirementId, serviceId: serviceId, deletedDate: IsNull() },
-      });
-
-      if (!mappings || mappings.length === 0) {
+      if (serviceId !== undefined && serviceId !== null && !isValidGuid(serviceId)) {
+        this.logger.warn(
+          `Skipping field extraction: invalid GUID serviceId='${serviceId}'`,
+        );
         return [];
       }
 
-      // Collect target requirement IDs to determine isOptional status
-      const targetReqIds = mappings.map((m) => m.targetRequirementId).filter(isValidGuid);
-      let targetReqMap = new Map<string, RequirementEntity>();
+      const hasValidServiceId = Boolean(serviceId && isValidGuid(serviceId));
 
-      if (targetReqIds.length > 0) {
-        const targetReqs = await this.requirementRepo.find({
-          where: { id: In(targetReqIds), deletedDate: IsNull() },
-        });
-        targetReqMap = new Map(targetReqs.map((r) => [r.id, r]));
+      const mappings = await this.requirementMappingRepo.find({
+        where: hasValidServiceId
+          ? [
+              { sourceRequirementId: requirementId, serviceId: serviceId!, deletedDate: IsNull() },
+              { sourceRequirementId: requirementId, serviceId: IsNull(), deletedDate: IsNull() },
+            ]
+          : { sourceRequirementId: requirementId, deletedDate: IsNull() },
+      });
+
+      const requirement = await this.requirementRepo.findOne({
+        where: { id: requirementId, deletedDate: IsNull() },
+      });
+
+      let fieldNames: string[] = [];
+      let targetReqMap = new Map<string, RequirementEntity>();
+      const mappingByFieldName = new Map<string, RequirementMappingEntity>();
+
+      if (mappings && mappings.length > 0) {
+        // Collect target requirement IDs to determine isOptional status
+        const targetReqIds = mappings.map((m) => m.targetRequirementId).filter(isValidGuid);
+
+        if (targetReqIds.length > 0) {
+          const targetReqs = await this.requirementRepo.find({
+            where: { id: In(targetReqIds), deletedDate: IsNull() },
+          });
+          targetReqMap = new Map(targetReqs.map((r) => [r.id, r]));
+        }
+
+        fieldNames = mappings
+          .map((m) => m.sourceFieldName || m.targetFieldName)
+          .filter(Boolean);
+
+        for (const m of mappings) {
+          const name = m.sourceFieldName || m.targetFieldName;
+          if (name) {
+            mappingByFieldName.set(name.toLowerCase().trim(), m);
+          }
+        }
       }
 
-      const fieldNames = mappings
-        .map((m) => m.sourceFieldName || m.targetFieldName)
-        .filter(Boolean);
+      // Fallback: If no database mappings found, use default standard fields for requirement
+      if (fieldNames.length === 0 && requirement) {
+        fieldNames = this.getDefaultFieldsForRequirement(
+          requirement.requirementCode,
+          requirement.name,
+        );
+      }
 
       if (fieldNames.length === 0) {
         return [];
@@ -70,23 +104,15 @@ export class ExtractionService extends IExtractionService {
       // Extract raw values from LLM / Bedrock
       const extracted = await this.bedrockService.extractFields(ocrText, fieldNames);
 
-      // Create a lookup from fieldName -> mapping -> targetRequirement
-      const mappingByFieldName = new Map<string, RequirementMappingEntity>();
-      for (const m of mappings) {
-        const name = m.sourceFieldName || m.targetFieldName;
-        if (name) {
-          mappingByFieldName.set(name.toLowerCase().trim(), m);
-        }
-      }
-
       // Attach isOptional metadata to each extracted field
       return (extracted || []).map((item) => {
-        const mapping = mappingByFieldName.get(item.field.toLowerCase());
+        const fieldName = String(item.field || (item as any).fieldName || '').trim();
+        const mapping = mappingByFieldName.get(fieldName.toLowerCase());
         const targetReq = mapping ? targetReqMap.get(mapping.targetRequirementId) : undefined;
         const isOptional = targetReq ? targetReq.isOptional : false;
 
         return {
-          field: item.field,
+          field: fieldName,
           value: item.value,
           confidence: item.confidence,
           isOptional,
@@ -96,6 +122,99 @@ export class ExtractionService extends IExtractionService {
       this.logger.error(`Error extracting fields: ${error.message}`, error.stack);
       throw error;
     }
+  }
+
+  private getDefaultFieldsForRequirement(
+    requirementCode?: string,
+    requirementName?: string,
+  ): string[] {
+    const code = (requirementCode || '').toUpperCase();
+    const name = (requirementName || '').toLowerCase();
+
+    if (
+      code.includes('TTR-REQ-001') ||
+      code.includes('CEM-REQ-003') ||
+      code.includes('CEM-REQ-006') ||
+      code.includes('EJS-REQ-004') ||
+      code.includes('REM-REQ-001') ||
+      code.includes('CTCTD-REQ-003') ||
+      name.includes('certificate of title') ||
+      name.includes('title')
+    ) {
+      return [
+        'Title No.',
+        'Client Name',
+        'RD Location',
+        'Address of the property',
+        'Title Type',
+        'Lot Number',
+        'Block Number',
+        'Survey Number',
+      ];
+    }
+
+    if (
+      code.includes('TTR-REQ-003') ||
+      code.includes('DOC-002') ||
+      name.includes('deed of absolute sale') ||
+      name.includes('deed of sale')
+    ) {
+      return [
+        'Vendor/Seller',
+        'Vendee/Buyer',
+        'Title No.',
+        'Consideration/Amount',
+        'Notarization Date',
+        'Notary Public',
+      ];
+    }
+
+    if (
+      code.includes('TTR-REQ-002') ||
+      code.includes('DOC-003') ||
+      name.includes('special power of attorney') ||
+      name.includes('spa')
+    ) {
+      return ['Principal', 'Attorney-in-fact', 'Notarization Date', 'Notary Public'];
+    }
+
+    if (
+      code.includes('TTR-REQ-006') ||
+      code.includes('DOC-004') ||
+      name.includes('tax declaration') ||
+      name.includes('tax clearance')
+    ) {
+      return [
+        'Tax Declaration Number',
+        'PIN',
+        'Owner Name',
+        'Assessed Value',
+        'Market Value',
+        'Property Location',
+      ];
+    }
+
+    if (
+      code.includes('TTR-REQ-004') ||
+      code.includes('TTR-REQ-005') ||
+      code.includes('DOC-005') ||
+      name.includes('receipt') ||
+      name.includes('payment')
+    ) {
+      return ['OR Number', 'Payor', 'Amount Paid', 'Payment Date'];
+    }
+
+    if (
+      code.includes('TTR-REQ-007') ||
+      code.includes('TTR-REQ-008') ||
+      name.includes('government issued-id') ||
+      name.includes('valid id') ||
+      name.includes('id with')
+    ) {
+      return ['ID Type', 'ID Number', 'Full Name', 'Date of Birth', 'Address'];
+    }
+
+    return [];
   }
 
   /**

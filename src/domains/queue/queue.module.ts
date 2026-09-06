@@ -8,6 +8,7 @@ import DocumentEntity from '../../shared/infrastructure/database/entities/docume
 import OCRRequestHistoryEntity from '../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionEntity from '../../shared/infrastructure/database/entities/transaction.entity.js';
+import TransactionServiceEntity from '../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { InternalHttpModule } from '../../shared/infrastructure/http/internal-http.module.js';
 import { IPdfSplitterService } from '../../shared/utils/pdf-splitter.service.abstract.js';
 import { PdfSplitterService } from '../../shared/utils/pdf-splitter.service.js';
@@ -28,6 +29,7 @@ import { OcrProcessor } from './processors/ocr.processor.js';
       RequirementEntity,
       OCRRequestHistoryEntity,
       TransactionEntity,
+      TransactionServiceEntity,
     ]),
     AwsModule,
     ValidationModule,

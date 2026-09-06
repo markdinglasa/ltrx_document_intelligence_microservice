@@ -20,10 +20,13 @@ import { TextractService } from '../../../shared/infrastructure/aws/textract.ser
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import OCRRequestHistoryEntity from '../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
+import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
+import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
+import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
+import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
-import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { OcrJobData } from '../ocr-queue.constants.js';
 @Processor(OCR_PROCESSING_QUEUE)
 export class OcrProcessor extends WorkerHost {
@@ -42,6 +45,10 @@ export class OcrProcessor extends WorkerHost {
     private readonly requirementRepo: Repository<RequirementEntity>,
     @InjectRepository(OCRRequestHistoryEntity)
     private readonly ocrHistoryRepo: Repository<OCRRequestHistoryEntity>,
+    @InjectRepository(TransactionEntity)
+    private readonly transactionRepo: Repository<TransactionEntity>,
+    @InjectRepository(TransactionServiceEntity)
+    private readonly transactionServiceRepo: Repository<TransactionServiceEntity>,
   ) {
     super();
   }
@@ -51,12 +58,31 @@ export class OcrProcessor extends WorkerHost {
     const {
       documentId,
       transactionId,
-      serviceId,
+      transactionServiceId,
+      serviceId: initialServiceId,
       userId,
       s3Key,
       fileName,
       requirementId: initialRequirementId,
     } = job.data;
+
+    let resolvedServiceId = initialServiceId || null;
+    if (!resolvedServiceId && transactionServiceId) {
+      const ts = await this.transactionServiceRepo.findOne({
+        where: { id: transactionServiceId, deletedDate: IsNull() },
+      });
+      if (ts?.serviceId) {
+        resolvedServiceId = ts.serviceId;
+      }
+    }
+    if (!resolvedServiceId && transactionId) {
+      const ts = await this.transactionServiceRepo.findOne({
+        where: { transactionId, deletedDate: IsNull() },
+      });
+      if (ts?.serviceId) {
+        resolvedServiceId = ts.serviceId;
+      }
+    }
 
     this.logger.log(`Starting OCR processing for documentId=${documentId}, file=${fileName}`);
 
@@ -93,7 +119,7 @@ export class OcrProcessor extends WorkerHost {
           requirementName,
           fileName,
           failureReason,
-          serviceId,
+          resolvedServiceId,
           activeRequirementId,
         );
         return {
@@ -135,7 +161,7 @@ export class OcrProcessor extends WorkerHost {
             requirementName,
             fileName,
             failureReason,
-            serviceId,
+            resolvedServiceId,
             activeRequirementId,
           );
           return {
@@ -156,7 +182,7 @@ export class OcrProcessor extends WorkerHost {
           requirementName,
           fileName,
           failureReason,
-          serviceId,
+          resolvedServiceId,
           activeRequirementId,
         );
         return {
@@ -167,16 +193,12 @@ export class OcrProcessor extends WorkerHost {
       }
 
       // 4. Document Classification (if not already classified)
-      if (!activeRequirementId && serviceId && isValidGuid(serviceId)) {
+      if (!activeRequirementId && resolvedServiceId && isValidGuid(resolvedServiceId)) {
         const classification = await this.classificationService.classifyDocument(
           ocrResult.text,
-          serviceId,
+          resolvedServiceId,
         );
-        if (
-          classification &&
-          classification.requirementId &&
-          isValidGuid(classification.requirementId)
-        ) {
+        if (classification?.requirementId && isValidGuid(classification.requirementId)) {
           activeRequirementId = sanitizeGuid(classification.requirementId);
           requirementName = classification.requirementName;
           await this.documentRepo.update(documentId, {
@@ -242,22 +264,115 @@ export class OcrProcessor extends WorkerHost {
 
       // 5. Field Extraction
       let extractedFields: { field: string; value: string | null; confidence: number }[] = [];
-      if (
-        activeRequirementId &&
-        isValidGuid(activeRequirementId) &&
-        serviceId &&
-        isValidGuid(serviceId)
-      ) {
+      if (activeRequirementId && isValidGuid(activeRequirementId)) {
         extractedFields = await this.extractionService.extractFields(
           ocrResult.text,
           activeRequirementId,
-          serviceId,
+          resolvedServiceId,
         );
         await this.extractionService.saveExtractedFields(documentId, extractedFields);
       }
 
+      // 5b. Post-OCR Filename Reconciliation: Update document originalFileName if fileNameFormat contains extracted fields
+      let finalFileName = fileName;
+      if (activeRequirementId && extractedFields.length > 0) {
+        const req = await this.requirementRepo.findOne({
+          where: { id: activeRequirementId, deletedDate: IsNull() },
+        });
+        if (req?.fileNameFormat) {
+          const fieldMap = new Map<string, string>();
+          for (const ef of extractedFields) {
+            if (ef.field && ef.value) {
+              fieldMap.set(ef.field.toLowerCase().trim(), ef.value);
+            }
+          }
+
+          const titleNumber =
+            fieldMap.get('title no.') ||
+            fieldMap.get('title number') ||
+            fieldMap.get('title no') ||
+            undefined;
+          const aprn = fieldMap.get('aprn') || undefined;
+          const tin = fieldMap.get('tin') || undefined;
+          const notarizationDate =
+            fieldMap.get('notarization date') || fieldMap.get('notarized date') || undefined;
+          const orNumber =
+            fieldMap.get('or number') ||
+            fieldMap.get('official receipt number') ||
+            fieldMap.get('receipt number') ||
+            undefined;
+          const ownerName =
+            fieldMap.get("owner's name") ||
+            fieldMap.get('owner name') ||
+            fieldMap.get('client name') ||
+            undefined;
+          const idName = fieldMap.get('id name') || fieldMap.get('id type') || undefined;
+          const idNumber = fieldMap.get('id number') || undefined;
+          const buyerName =
+            fieldMap.get("buyer's name") ||
+            fieldMap.get('buyer name') ||
+            fieldMap.get('vendee/buyer') ||
+            undefined;
+
+          if (
+            titleNumber ||
+            aprn ||
+            tin ||
+            notarizationDate ||
+            orNumber ||
+            ownerName ||
+            idName ||
+            idNumber ||
+            buyerName
+          ) {
+            let txnNumber = 'TXN';
+            let applicantName = 'applicant';
+            if (transactionId) {
+              const tx = await this.transactionRepo.findOne({
+                where: { id: transactionId, deletedDate: IsNull() },
+                relations: ['user'],
+              });
+              if (tx?.transactionNumber) txnNumber = tx.transactionNumber;
+              if (tx?.user) {
+                applicantName = `${tx.user.firstName || ''}_${tx.user.lastName || ''}`
+                  .trim()
+                  .toLowerCase();
+              }
+            }
+
+            finalFileName = generateFileNameFromFormat(
+              req.fileNameFormat,
+              {
+                applicantName,
+                transactionNumber: txnNumber,
+                requirementName: req.name,
+                requirementCode: req.requirementCode,
+                documentName: req.name,
+                documentIdentifier: req.name,
+                titleNumber,
+                aprn,
+                tin,
+                notarizationDate,
+                orNumber,
+                ownerName,
+                idName,
+                idNumber,
+                buyerName,
+                date: new Date().toISOString().split('T')[0],
+              },
+              fileName,
+            );
+
+            this.logger.log(
+              `Reconciled document ${documentId} fileName from '${fileName}' to '${finalFileName}' based on extracted fields.`,
+            );
+          }
+        }
+      }
+
       // 6. Update Document entity
       await this.documentRepo.update(documentId, {
+        originalFileName: finalFileName,
         ocrProcessed: true,
         ocrText: ocrResult.text.substring(0, 255), // schema varchar(255)
         ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
@@ -274,9 +389,9 @@ export class OcrProcessor extends WorkerHost {
           status: OCRHistoryStatus.SUCCESS,
           response: JSON.stringify(extractedFields),
           payload: JSON.stringify({
-            fileName,
+            fileName: finalFileName,
             s3Key,
-            serviceId,
+            serviceId: resolvedServiceId,
             requirementId: activeRequirementId,
           }),
           errorMessage: null,
@@ -292,7 +407,7 @@ export class OcrProcessor extends WorkerHost {
         details: JSON.stringify({
           transactionId,
           requirementName,
-          fileName,
+          fileName: finalFileName,
           ocrStatus: OCRStatus.SUCCESS,
           fieldsExtracted: extractedFields.length,
         }),
@@ -372,12 +487,7 @@ export class OcrProcessor extends WorkerHost {
     });
 
     // 2. Create blank configured fields if requirement is known
-    if (
-      requirementId &&
-      isValidGuid(requirementId) &&
-      serviceId &&
-      isValidGuid(serviceId)
-    ) {
+    if (requirementId && isValidGuid(requirementId) && serviceId && isValidGuid(serviceId)) {
       const blankFields = await this.extractionService.extractFields('', requirementId, serviceId);
       if (blankFields && blankFields.length > 0) {
         await this.extractionService.saveExtractedFields(documentId, blankFields);
