@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { ENTITY } from '../models/general-model.js';
 import DocumentEntity from './document.entity.js';
 import { LineEntity } from './general.entity.js';
-
 /**
  * Stores individual OCR-extracted field values for a document.
  * Each record represents one field (e.g., "Title No.", "Buyer's Name")
@@ -18,10 +17,10 @@ export default class ExtractedFieldEntity extends LineEntity {
   documentId!: string;
 
   @Column({ name: 'Field', type: 'varchar', length: 255, nullable: false })
-  fieldName!: string;
+  field!: string;
 
   @Column({ name: 'Value', type: 'text', nullable: true })
-  fieldValue!: string | null;
+  value!: string | null;
 
   @Column({ name: 'Confidence', type: 'decimal', precision: 5, scale: 2, nullable: true })
   confidence!: number | null;
@@ -31,6 +30,9 @@ export default class ExtractedFieldEntity extends LineEntity {
 
   @Column({ name: 'ExtractedDate', type: 'datetimeoffset', nullable: true })
   extractedDate!: Date | null;
+
+  @Column({ name: 'Placeholder', type: 'varchar', length: 255, nullable: true })
+  placeholder!: string | null;
 
   @BeforeInsert()
   generateId() {

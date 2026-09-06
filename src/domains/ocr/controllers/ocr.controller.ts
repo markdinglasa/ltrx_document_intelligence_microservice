@@ -17,6 +17,7 @@ import { ProcessBatchDto } from '../dtos/process-batch.dto.js';
 import { ProcessCompositeBatchDto } from '../dtos/process-composite.dto.js';
 import { ProcessReplacementDto } from '../dtos/process-replacement.dto.js';
 import { UpdateFieldDto } from '../dtos/update-field.dto.js';
+import { OcrHealthService } from '../services/ocr-health.service.js';
 import { OcrService } from '../services/ocr.service.js';
 
 @ApiTags('Document Intelligence & OCR')
@@ -24,9 +25,26 @@ import { OcrService } from '../services/ocr.service.js';
 export class OcrController {
   private readonly logger = new Logger(OcrController.name);
 
-  constructor(private readonly ocrService: OcrService) {}
+  constructor(
+    private readonly ocrService: OcrService,
+    private readonly ocrHealthService: OcrHealthService,
+  ) {}
 
   // 0. Health & Verification Test
+  @Get('is-online')
+  @ApiOperation({ summary: 'Check if Document Intelligence & OCR services are online' })
+  @ApiResponse({ status: 200, description: 'Online status retrieved successfully' })
+  async isOnlineHttp() {
+    this.logger.log('HTTP GET /is-online endpoint reached');
+    return this.ocrHealthService.checkStatus();
+  }
+
+  @MessagePattern('ocr.is-online')
+  async isOnline() {
+    this.logger.log('Received message: ocr.is-online');
+    return this.ocrHealthService.checkStatus();
+  }
+
   @Get('test-ocr')
   @ApiOperation({ summary: 'Test OCR service availability' })
   @ApiResponse({ status: 200, description: 'OCR service is reachable' })

@@ -36,6 +36,10 @@ export class ProcessBatchDto {
   serviceId?: string | null;
 
   @IsString()
+  @IsOptional()
+  transactionServiceId?: string | null;
+
+  @IsString()
   @IsNotEmpty()
   userId!: string;
 

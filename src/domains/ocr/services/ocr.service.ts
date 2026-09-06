@@ -3,9 +3,7 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Queue } from 'bullmq';
-import { ExtractionService } from '../../extraction/services/extraction.service.js';
-import { BatchUploadJobData, OcrJobData } from '../../queue/ocr-queue.constants.js';
-import { ValidationService } from '../../validation/services/validation.service.js';
+import { In, IsNull, Repository } from 'typeorm';
 import {
   OCR_BATCH_QUEUE,
   OCR_MODULE_NAME,
@@ -17,7 +15,9 @@ import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import ExtractedFieldEntity from '../../../shared/infrastructure/database/entities/extracted-field.entity.js';
-import { In, IsNull, Repository } from 'typeorm';
+import { ExtractionService } from '../../extraction/services/extraction.service.js';
+import { BatchUploadJobData, OcrJobData } from '../../queue/ocr-queue.constants.js';
+import { ValidationService } from '../../validation/services/validation.service.js';
 import { ProcessBatchDto } from '../dtos/process-batch.dto.js';
 import { ProcessReplacementDto } from '../dtos/process-replacement.dto.js';
 import { UpdateFieldDto } from '../dtos/update-field.dto.js';
@@ -93,6 +93,9 @@ export class OcrService extends IOcrService {
           doc.fileSize,
           doc.fileType,
           doc.requirementId,
+          dto.transactionServiceId || null,
+          1,
+          dto.transactionId,
         );
 
         if (!valCheck.valid) {
@@ -257,19 +260,19 @@ export class OcrService extends IOcrService {
     );
 
     let field = await this.extractedFieldRepo.findOne({
-      where: { documentId: dto.documentId, fieldName: dto.fieldName, deletedDate: IsNull() },
+      where: { documentId: dto.documentId, field: dto.fieldName, deletedDate: IsNull() },
     });
 
     if (!field) {
       field = this.extractedFieldRepo.create({
         documentId: dto.documentId,
-        fieldName: dto.fieldName,
-        fieldValue: dto.value,
+        field: dto.fieldName,
+        value: dto.value,
         isUserModified: true,
         extractedDate: new Date(),
       });
     } else {
-      field.fieldValue = dto.value;
+      field.value = dto.value;
       field.isUserModified = true;
     }
 
@@ -326,7 +329,7 @@ export class OcrService extends IOcrService {
     this.logger.log(`Handling re-execution for document ${documentId} (overwrite=${overwrite})`);
 
     const existingFields = await this.extractionService.getFieldsByDocumentId(documentId);
-    const existingMap = new Map(existingFields.map((f) => [f.fieldName, f]));
+    const existingMap = new Map(existingFields.map((f) => [f.field, f]));
 
     const fieldsToSave: ExtractedFieldEntity[] = [];
 
@@ -339,7 +342,7 @@ export class OcrService extends IOcrService {
           fieldsToSave.push(existing);
         } else {
           // Overwrite with newly extracted OCR results (AC 37, 62)
-          existing.fieldValue = newField.value;
+          existing.value = newField.value;
           existing.confidence = newField.confidence;
           existing.isUserModified = false;
           fieldsToSave.push(existing);
@@ -347,8 +350,8 @@ export class OcrService extends IOcrService {
       } else {
         const created = this.extractedFieldRepo.create({
           documentId,
-          fieldName: newField.fieldName,
-          fieldValue: newField.value,
+          field: newField.fieldName,
+          value: newField.value,
           confidence: newField.confidence,
           isUserModified: false,
           extractedDate: new Date(),

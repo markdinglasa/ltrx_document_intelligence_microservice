@@ -2,8 +2,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { BedrockService } from '../../../../shared/infrastructure/aws/bedrock.service.js';
 import ExtractedFieldEntity from '../../../../shared/infrastructure/database/entities/extracted-field.entity.js';
-import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
 import RequirementMappingEntity from '../../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
+import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
 import { ExtractionService } from '../extraction.service.js';
 
 describe('ExtractionService', () => {
@@ -13,6 +13,13 @@ describe('ExtractionService', () => {
   let mockReqMappingRepo: any;
   let mockReqRepo: any;
 
+  const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
+  const MOCK_SERVICE_ID = '825585DE-714C-41DC-A8A7-7E3513F8F20E';
+  const MOCK_REQ_DOAS = '4C5DDBCB-890F-4C4F-B225-D5FDBA8DFE61';
+  const MOCK_TARGET_REQ_1 = 'AC5E56D5-53A3-4790-9F14-F31B95F2EC66';
+  const MOCK_TARGET_REQ_2 = '6A528C54-7827-48AC-AD78-5E064BEA959D';
+  const MOCK_TARGET_REQ_3 = '11111111-2222-3333-4444-555555555555';
+
   beforeEach(async () => {
     mockBedrockService = {
       extractFields: jest.fn(),
@@ -21,7 +28,7 @@ describe('ExtractionService', () => {
     mockExtractedFieldRepo = {
       create: jest.fn((dto) => dto),
       save: jest.fn((entities) => Promise.resolve(entities)),
-      find: jest.fn(),
+      find: jest.fn().mockResolvedValue([]),
       count: jest.fn(),
     };
 
@@ -57,103 +64,171 @@ describe('ExtractionService', () => {
   describe('extractFields', () => {
     it('should query target field names, resolve isOptional from target requirements and call Bedrock', async () => {
       mockReqMappingRepo.find.mockResolvedValueOnce([
-        { targetFieldName: 'Title No.', targetRequirementId: 'req-target-1' },
-        { targetFieldName: "Buyer's Name", targetRequirementId: 'req-target-2' },
-        { targetFieldName: 'Unit No./PBL', targetRequirementId: 'req-target-3' },
+        { targetFieldName: 'Title No.', targetRequirementId: MOCK_TARGET_REQ_1 },
+        { targetFieldName: "Buyer's Name", targetRequirementId: MOCK_TARGET_REQ_2 },
+        { targetFieldName: 'Unit No./PBL', targetRequirementId: MOCK_TARGET_REQ_3 },
       ]);
 
       mockReqRepo.find.mockResolvedValueOnce([
-        { id: 'req-target-1', isOptional: false },
-        { id: 'req-target-2', isOptional: false },
-        { id: 'req-target-3', isOptional: true },
+        { id: MOCK_TARGET_REQ_1, isOptional: false },
+        { id: MOCK_TARGET_REQ_2, isOptional: false },
+        { id: MOCK_TARGET_REQ_3, isOptional: true },
       ]);
 
       mockBedrockService.extractFields.mockResolvedValueOnce([
-        { fieldName: 'Title No.', value: 'T-98765', confidence: 0.99 },
-        { fieldName: "Buyer's Name", value: 'Maria Santos', confidence: 0.95 },
-        { fieldName: 'Unit No./PBL', value: null, confidence: 0 },
+        { field: 'Title No.', value: 'T-98765', confidence: 0.99 },
+        { field: "Buyer's Name", value: 'Maria Santos', confidence: 0.95 },
+        { field: 'Unit No./PBL', value: null, confidence: 0 },
       ]);
 
       const result = await service.extractFields(
         'DEED OF ABSOLUTE SALE text...',
-        'req-deed-of-sale',
-        'srv-title-transfer',
+        MOCK_REQ_DOAS,
+        MOCK_SERVICE_ID,
       );
 
       expect(result).toHaveLength(3);
-      expect(result[0]).toEqual({ fieldName: 'Title No.', value: 'T-98765', confidence: 0.99, isOptional: false });
-      expect(result[2]).toEqual({ fieldName: 'Unit No./PBL', value: null, confidence: 0, isOptional: true });
+      expect(result[0]).toEqual({
+        field: 'Title No.',
+        value: 'T-98765',
+        confidence: 0.99,
+        isOptional: false,
+      });
+      expect(result[2]).toEqual({
+        field: 'Unit No./PBL',
+        value: null,
+        confidence: 0,
+        isOptional: true,
+      });
 
-      expect(mockBedrockService.extractFields).toHaveBeenCalledWith(
-        expect.any(String),
-        ['Title No.', "Buyer's Name", 'Unit No./PBL'],
-      );
+      expect(mockBedrockService.extractFields).toHaveBeenCalledWith(expect.any(String), [
+        'Title No.',
+        "Buyer's Name",
+        'Unit No./PBL',
+      ]);
+    });
+
+    it('should return empty array when requirementId or serviceId is invalid GUID', async () => {
+      const res1 = await service.extractFields('some text', 'invalid-id', MOCK_SERVICE_ID);
+      expect(res1).toEqual([]);
+
+      const res2 = await service.extractFields('some text', MOCK_REQ_DOAS, 'invalid-service');
+      expect(res2).toEqual([]);
     });
   });
 
   describe('saveExtractedFields', () => {
     it('should save mandatory fields even if null, but skip optional fields if null or empty', async () => {
       const fields = [
-        { fieldName: 'Title No.', value: 'T-12345', confidence: 0.95, isOptional: false },
-        { fieldName: 'Mandatory Missing', value: null, confidence: 0, isOptional: false },
-        { fieldName: 'Optional Missing', value: null, confidence: 0, isOptional: true },
-        { fieldName: 'Optional Empty', value: '   ', confidence: 0, isOptional: true },
-        { fieldName: 'Optional Present', value: 'Block 5 Lot 2', confidence: 0.9, isOptional: true },
+        { field: 'Title No.', value: 'T-12345', confidence: 0.95, isOptional: false },
+        { field: 'Mandatory Missing', value: null, confidence: 0, isOptional: false },
+        { field: 'Optional Missing', value: null, confidence: 0, isOptional: true },
+        { field: 'Optional Empty', value: '   ', confidence: 0, isOptional: true },
+        {
+          field: 'Optional Present',
+          value: 'Block 5 Lot 2',
+          confidence: 0.9,
+          isOptional: true,
+        },
       ];
 
-      const saved = await service.saveExtractedFields('doc-100', fields);
+      const saved = await service.saveExtractedFields(MOCK_DOC_ID, fields);
 
       // Only 3 should be saved: Title No., Mandatory Missing, and Optional Present
       expect(saved).toHaveLength(3);
-      expect(saved.map((s) => s.fieldName)).toEqual([
+      expect(saved.map((s) => s.field)).toEqual([
         'Title No.',
         'Mandatory Missing',
         'Optional Present',
       ]);
     });
 
-    it('should filter out entries with empty or invalid fieldName', async () => {
+    it('should filter out entries with empty or invalid field', async () => {
       const fields = [
-        { fieldName: '', value: 'ignored', confidence: 0 },
-        { fieldName: 'Valid Field', value: 'Valid Value', confidence: 0.9 },
+        { field: '', value: 'ignored', confidence: 0 },
+        { field: 'Valid Field', value: 'Valid Value', confidence: 0.9 },
         // @ts-ignore
-        { fieldName: null, value: 'ignored', confidence: 0 },
+        { field: null, value: 'ignored', confidence: 0 },
       ];
 
-      const saved = await service.saveExtractedFields('doc-100', fields as any);
+      const saved = await service.saveExtractedFields(MOCK_DOC_ID, fields as any);
 
       expect(saved).toHaveLength(1);
-      expect(saved[0].fieldName).toBe('Valid Field');
-      expect(saved[0].fieldValue).toBe('Valid Value');
+      expect(saved[0].field).toBe('Valid Field');
+      expect(saved[0].value).toBe('Valid Value');
+    });
+
+    it('should return empty array when documentId is an invalid GUID', async () => {
+      const saved = await service.saveExtractedFields('invalid-doc', [
+        { field: 'Valid Field', value: 'Valid Value', confidence: 0.9 },
+      ]);
+      expect(saved).toEqual([]);
+    });
+
+    it('should soft-delete prior unmodified fields for documentId before saving new ones (clean-before-write idempotency)', async () => {
+      const priorField = {
+        id: 'f-old-1',
+        documentId: MOCK_DOC_ID,
+        field: 'Title No.',
+        value: 'Old-Value',
+        isUserModified: false,
+        deletedDate: null,
+      };
+      mockExtractedFieldRepo.find.mockResolvedValueOnce([priorField]);
+
+      const newFields = [
+        { field: 'Title No.', value: 'New-Value', confidence: 0.95, isOptional: false },
+      ];
+
+      const saved = await service.saveExtractedFields(MOCK_DOC_ID, newFields);
+
+      // Prior field should have deletedDate set
+      expect(priorField.deletedDate).toBeInstanceOf(Date);
+      expect(mockExtractedFieldRepo.save).toHaveBeenCalledWith([priorField]);
+
+      // New field should be saved
+      expect(saved).toHaveLength(1);
+      expect(saved[0].value).toBe('New-Value');
     });
   });
 
   describe('checkUserModifiedFields', () => {
     it('should return true when user modified fields exist (AC 36-38)', async () => {
       mockExtractedFieldRepo.count.mockResolvedValueOnce(1);
-      const hasModified = await service.checkUserModifiedFields('doc-100');
+      const hasModified = await service.checkUserModifiedFields(MOCK_DOC_ID);
       expect(hasModified).toBe(true);
     });
 
     it('should return false when no user modified fields exist', async () => {
       mockExtractedFieldRepo.count.mockResolvedValueOnce(0);
-      const hasModified = await service.checkUserModifiedFields('doc-100');
+      const hasModified = await service.checkUserModifiedFields(MOCK_DOC_ID);
       expect(hasModified).toBe(false);
+    });
+
+    it('should return false early when documentId is invalid GUID', async () => {
+      const res = await service.checkUserModifiedFields('invalid-id');
+      expect(res).toBe(false);
+      expect(mockExtractedFieldRepo.count).not.toHaveBeenCalled();
     });
   });
 
   describe('deleteFieldsByDocumentId', () => {
     it('should soft delete existing extracted fields (AC 8-9)', async () => {
       const mockFields = [
-        { id: 'f-1', documentId: 'doc-100', deletedDate: null },
-        { id: 'f-2', documentId: 'doc-100', deletedDate: null },
+        { id: 'f-1', documentId: MOCK_DOC_ID, deletedDate: null },
+        { id: 'f-2', documentId: MOCK_DOC_ID, deletedDate: null },
       ];
       mockExtractedFieldRepo.find.mockResolvedValueOnce(mockFields);
 
-      await service.deleteFieldsByDocumentId('doc-100');
+      await service.deleteFieldsByDocumentId(MOCK_DOC_ID);
 
       expect(mockExtractedFieldRepo.save).toHaveBeenCalled();
       expect(mockFields[0].deletedDate).toBeInstanceOf(Date);
+    });
+
+    it('should return early when documentId is invalid GUID', async () => {
+      await service.deleteFieldsByDocumentId('invalid-id');
+      expect(mockExtractedFieldRepo.find).not.toHaveBeenCalled();
     });
   });
 });

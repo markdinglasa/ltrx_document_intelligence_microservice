@@ -1,7 +1,7 @@
 import ExtractedFieldEntity from '../../../shared/infrastructure/database/entities/extracted-field.entity.js';
 
 export interface ExtractedFieldItem {
-  fieldName: string;
+  field: string;
   value: string | null;
   confidence: number;
   isOptional?: boolean;

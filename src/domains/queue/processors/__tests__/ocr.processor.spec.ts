@@ -30,6 +30,12 @@ describe('OcrProcessor', () => {
   let mockReqRepo: any;
   let mockOcrHistoryRepo: any;
 
+  const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
+  const MOCK_TX_ID = '6A528C54-7827-48AC-AD78-5E064BEA959D';
+  const MOCK_SERVICE_ID = '825585DE-714C-41DC-A8A7-7E3513F8F20E';
+  const MOCK_USER_ID = 'AC5E56D5-53A3-4790-9F14-F31B95F2EC66';
+  const MOCK_REQ_ID = '4C5DDBCB-890F-4C4F-B225-D5FDBA8DFE61';
+
   beforeEach(async () => {
     mockS3Service = {
       downloadFile: jest.fn().mockResolvedValue(Buffer.from('sample pdf content')),
@@ -54,7 +60,7 @@ describe('OcrProcessor', () => {
 
     mockClassificationService = {
       classifyDocument: jest.fn().mockResolvedValue({
-        requirementId: 'req-title',
+        requirementId: MOCK_REQ_ID,
         requirementName: 'Transfer Certificate of Title',
         confidence: 0.95,
       }),
@@ -62,7 +68,7 @@ describe('OcrProcessor', () => {
 
     mockExtractionService = {
       extractFields: jest.fn().mockResolvedValue([
-        { fieldName: 'Title No.', value: '123456', confidence: 0.99 },
+        { field: 'Title No.', value: '123456', confidence: 0.99 },
       ]),
       saveExtractedFields: jest.fn().mockResolvedValue([]),
     };
@@ -73,10 +79,11 @@ describe('OcrProcessor', () => {
 
     mockDocRepo = {
       update: jest.fn().mockResolvedValue({ affected: 1 }),
+      count: jest.fn().mockResolvedValue(0),
     };
 
     mockReqRepo = {
-      findOne: jest.fn().mockResolvedValue({ id: 'req-title', name: 'Transfer Certificate of Title' }),
+      findOne: jest.fn().mockResolvedValue({ id: MOCK_REQ_ID, name: 'Transfer Certificate of Title' }),
     };
 
     mockOcrHistoryRepo = {
@@ -114,13 +121,13 @@ describe('OcrProcessor', () => {
     it('should complete full OCR extraction and log success audit trail (AC 19, 43-44)', async () => {
       const mockJob = {
         data: {
-          documentId: 'doc-1',
-          transactionId: 'tx-100',
-          serviceId: 'srv-title-transfer',
-          userId: 'user-1',
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
           s3Key: 'docs/doc-1.pdf',
           fileName: 'title.pdf',
-          requirementId: 'req-title',
+          requirementId: MOCK_REQ_ID,
         },
       } as unknown as Job;
 
@@ -128,17 +135,71 @@ describe('OcrProcessor', () => {
 
       expect(result.success).toBe(true);
       expect(result.status).toBe(OCRStatus.SUCCESS);
-      expect(mockDocRepo.update).toHaveBeenCalledWith('doc-1', expect.objectContaining({
+      expect(mockDocRepo.update).toHaveBeenCalledWith(MOCK_DOC_ID, expect.objectContaining({
         ocrProcessed: true,
         ocrConfidence: 98.5,
       }));
       expect(mockOcrHistoryRepo.save).toHaveBeenCalledWith(expect.objectContaining({
-        documentId: 'doc-1',
+        documentId: MOCK_DOC_ID,
         status: OCRHistoryStatus.SUCCESS,
       }));
       expect(mockAuditTrailService.create).toHaveBeenCalledWith(expect.objectContaining({
         action: OCRAuditAction.EXTRACTION_COMPLETED,
       }));
+    });
+  });
+
+  describe('process (maxFiles / duplicate guard)', () => {
+    it('should re-route to OTHER_FILES and skip field extraction when requirement has reached maxFiles limit', async () => {
+      mockClassificationService.classifyDocument.mockResolvedValueOnce({
+        requirementId: MOCK_REQ_ID,
+        requirementName: 'Transfer Certificate of Title',
+        confidence: 0.95,
+      });
+
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: MOCK_REQ_ID,
+        name: 'Transfer Certificate of Title',
+        maxFiles: 1,
+      });
+
+      // 1 file already exists for this requirement
+      mockDocRepo.count.mockResolvedValueOnce(1);
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/duplicate-title.pdf',
+          fileName: 'duplicate-title.pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(false);
+      expect(result.status).toBe(OCRStatus.PROCESSING_FAILED);
+      expect(result.failureReason).toContain('already reached its maximum allowed file(s)');
+
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        MOCK_DOC_ID,
+        expect.objectContaining({
+          category: 'OTHER_FILES',
+          requirementId: null,
+          ocrProcessed: true,
+        }),
+      );
+
+      expect(mockExtractionService.saveExtractedFields).not.toHaveBeenCalled();
+
+      expect(mockOcrHistoryRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: MOCK_DOC_ID,
+          status: OCRHistoryStatus.FAILED_VALIDATION,
+        }),
+      );
     });
   });
 
@@ -151,13 +212,13 @@ describe('OcrProcessor', () => {
 
       const mockJob = {
         data: {
-          documentId: 'doc-blank',
-          transactionId: 'tx-100',
-          serviceId: 'srv-title-transfer',
-          userId: 'user-1',
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
           s3Key: 'docs/blank.pdf',
           fileName: 'blank.pdf',
-          requirementId: 'req-title',
+          requirementId: MOCK_REQ_ID,
         },
       } as unknown as Job;
 
@@ -168,7 +229,7 @@ describe('OcrProcessor', () => {
       expect(result.failureReason).toBe(OCRFailureReason.BLANK_DOCUMENT);
 
       // Verify document was updated with failure reason but not deleted (AC 4, 5)
-      expect(mockDocRepo.update).toHaveBeenCalledWith('doc-blank', expect.objectContaining({
+      expect(mockDocRepo.update).toHaveBeenCalledWith(MOCK_DOC_ID, expect.objectContaining({
         ocrProcessed: true,
         ocrProcessFailedReason: OCRFailureReason.BLANK_DOCUMENT,
       }));
@@ -178,7 +239,7 @@ describe('OcrProcessor', () => {
 
       // Verify OCRRequestHistory entry (AC 64-69)
       expect(mockOcrHistoryRepo.save).toHaveBeenCalledWith(expect.objectContaining({
-        documentId: 'doc-blank',
+        documentId: MOCK_DOC_ID,
         status: OCRHistoryStatus.NOT_READABLE,
         errorMessage: OCRFailureReason.BLANK_DOCUMENT,
       }));
@@ -196,13 +257,13 @@ describe('OcrProcessor', () => {
 
       const mockJob = {
         data: {
-          documentId: 'doc-zip',
-          transactionId: 'tx-100',
-          serviceId: 'srv-1',
-          userId: 'user-1',
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
           s3Key: 'docs/dashboard.zip',
           fileName: 'dashboard.zip',
-          requirementId: 'req-title',
+          requirementId: MOCK_REQ_ID,
         },
       } as unknown as Job;
 
@@ -212,7 +273,7 @@ describe('OcrProcessor', () => {
       expect(result.status).toBe(OCRStatus.NOT_READABLE);
       expect(result.failureReason).toBe(OCRFailureReason.UNSUPPORTED_CONTENT);
 
-      expect(mockDocRepo.update).toHaveBeenCalledWith('doc-zip', expect.objectContaining({
+      expect(mockDocRepo.update).toHaveBeenCalledWith(MOCK_DOC_ID, expect.objectContaining({
         ocrProcessed: true,
         ocrProcessFailedReason: OCRFailureReason.UNSUPPORTED_CONTENT,
       }));
@@ -224,25 +285,25 @@ describe('OcrProcessor', () => {
 
       const mockJob = {
         data: {
-          documentId: 'doc-err',
-          transactionId: 'tx-100',
-          serviceId: 'srv-1',
-          userId: 'user-1',
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
           s3Key: 'docs/err.pdf',
           fileName: 'err.pdf',
-          requirementId: 'req-title',
+          requirementId: MOCK_REQ_ID,
         },
       } as unknown as Job;
 
       await expect(processor.process(mockJob)).rejects.toThrow('Textract service down');
 
-      expect(mockDocRepo.update).toHaveBeenCalledWith('doc-err', expect.objectContaining({
+      expect(mockDocRepo.update).toHaveBeenCalledWith(MOCK_DOC_ID, expect.objectContaining({
         ocrProcessed: true,
         ocrProcessFailedReason: 'Textract service down',
       }));
 
       expect(mockOcrHistoryRepo.save).toHaveBeenCalledWith(expect.objectContaining({
-        documentId: 'doc-err',
+        documentId: MOCK_DOC_ID,
         status: OCRHistoryStatus.FAILED_OCR,
       }));
     });

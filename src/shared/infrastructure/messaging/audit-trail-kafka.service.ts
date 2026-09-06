@@ -1,20 +1,22 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Kafka, Producer } from 'kafkajs';
-import { randomUUID } from 'node:crypto';
 import { Repository } from 'typeorm';
-import { AuditTrailStatus } from '../../common/status.js';
+import { randomUUID } from 'node:crypto';
 import { KAFKA_TOPICS } from '../../common/kafka.constants.js';
+import { AuditTrailStatus } from '../../common/status.js';
 import { AuditTrailService } from '../../contracts/audit-trail.service.abstract.js';
 import AuditTrailEntity from '../database/entities/audit-trail.entity.js';
-
 /**
  * Event-driven audit trail service using Kafka.
  * Emits audit events to Kafka topic 'audit-trail.log' with an automatic
  * direct database fallback if Kafka broker is unavailable.
  */
 @Injectable()
-export class AuditTrailKafkaService extends AuditTrailService implements OnModuleInit, OnModuleDestroy {
+export class AuditTrailKafkaService
+  extends AuditTrailService
+  implements OnModuleInit, OnModuleDestroy
+{
   private readonly logger = new Logger(AuditTrailKafkaService.name);
   private kafkaProducer?: Producer;
   private isProducerConnected = false;
@@ -110,7 +112,9 @@ export class AuditTrailKafkaService extends AuditTrailService implements OnModul
             },
           ],
         });
-        this.logger.debug(`Audit event dispatched to Kafka [${KAFKA_TOPICS.AUDIT_TRAIL_LOG}] for action=${dto.action}`);
+        this.logger.debug(
+          `Audit event dispatched to Kafka [${KAFKA_TOPICS.AUDIT_TRAIL_LOG}] for action=${dto.action}`,
+        );
         return { success: true, transport: 'kafka' };
       } catch (error: unknown) {
         this.logger.warn(

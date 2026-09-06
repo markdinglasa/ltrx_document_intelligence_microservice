@@ -3,8 +3,14 @@ export interface ClassificationResult {
   confidence: number;
 }
 
+export interface MultiPageGroupResult {
+  requirementName: string;
+  pages: number[];
+  confidence: number;
+}
+
 export interface FieldExtractionResult {
-  fieldName: string;
+  field: string;
   value: string | null;
   confidence: number;
 }
@@ -16,9 +22,12 @@ export abstract class IBedrockService {
     requirementNames: string[],
   ): Promise<ClassificationResult | null>;
 
+  /** Classify and segment multi-page document into grouped requirement pages. */
+  abstract classifyMultiPageDocument(
+    pages: { pageNumber: number; text: string }[],
+    requirementNames: string[],
+  ): Promise<MultiPageGroupResult[]>;
+
   /** Extract specific fields from the document text. */
-  abstract extractFields(
-    ocrText: string,
-    fieldNames: string[],
-  ): Promise<FieldExtractionResult[]>;
+  abstract extractFields(ocrText: string, fieldNames: string[]): Promise<FieldExtractionResult[]>;
 }

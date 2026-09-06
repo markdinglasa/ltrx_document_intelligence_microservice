@@ -6,12 +6,15 @@ import {
   ClassificationResult,
   FieldExtractionResult,
   IBedrockService,
+  MultiPageGroupResult,
 } from './bedrock.service.abstract.js';
 
-export type { ClassificationResult, FieldExtractionResult };
+export type { ClassificationResult, FieldExtractionResult, MultiPageGroupResult };
+
 function isNullOrUndefined(field: { value: string | null }): string | null {
   return field.value === null ? null : String(field.value).trim();
 }
+
 @Injectable()
 export class BedrockService extends IBedrockService {
   private readonly logger = new Logger(BedrockService.name);
@@ -81,14 +84,75 @@ export class BedrockService extends IBedrockService {
   }
 
   /**
+   * Classify and segment a multi-page document into grouped requirement pages.
+   * Gives the LLM global context of all pages so continuation pages (e.g. Deed of Sale page 2 acknowledgment)
+   * are grouped into the same requirement file rather than fragmented.
+   * @param pages The pages with their page number and OCR text
+   * @param requirementNames Allowed categories
+   */
+  async classifyMultiPageDocument(
+    pages: { pageNumber: number; text: string }[],
+    requirementNames: string[],
+  ): Promise<MultiPageGroupResult[]> {
+    this.logger.log(`Classifying multi-page document (${pages.length} pages) using Bedrock`);
+
+    if (!pages || pages.length === 0 || !requirementNames || requirementNames.length === 0) {
+      return [];
+    }
+
+    const pagesFormatted = pages.map((p) => `--- PAGE ${p.pageNumber} ---\n${p.text}`).join('\n\n');
+
+    const prompt = `You are an expert AI document classifier and boundary segmenter for multi-page legal documents (such as Deed of Absolute Sale, Transfer Certificate of Title, Tax Declarations, Receipts, Identification Cards, etc.).
+A single composite PDF may contain one or more distinct requirement documents.
+Multi-page documents often span multiple consecutive pages (e.g. Page 1 has terms and property details, Page 2 has witness signatures and notarial acknowledgment; or a receipt or tax clearance spanning pages). Continuation pages (such as signature pages, acknowledgments, notarizations, technical descriptions, or subsequent terms) belong to the SAME logical document as their preceding page and MUST be grouped together.
+
+Allowed Categories:
+${requirementNames.join(', ')}
+
+Document Pages:
+${pagesFormatted}
+
+Analyze all pages and group them by document. Each page MUST belong to a group.
+Respond STRICTLY in the following JSON format without any markdown or extra text:
+{
+  "groups": [
+    {
+      "requirementName": "Name of the requirement from Allowed Categories",
+      "pages": [1, 2],
+      "confidence": 0.95
+    }
+  ]
+}`;
+
+    try {
+      const responseJson = await this._invokeModel(prompt);
+      if (responseJson?.groups && Array.isArray(responseJson.groups)) {
+        return responseJson.groups
+          .map((g: any) => ({
+            requirementName: String(g.requirementName || 'Unclassified').trim(),
+            pages: Array.isArray(g.pages)
+              ? g.pages.map(Number).filter((n: number) => !Number.isNaN(n))
+              : [],
+            confidence: typeof g.confidence === 'number' ? Number(g.confidence) : 0.85,
+          }))
+          .filter((g: { pages: any[] }) => g.pages.length > 0);
+      }
+      return [];
+    } catch (error) {
+      this.logger.error('Error classifying multi-page document with Bedrock', error);
+      throw error;
+    }
+  }
+
+  /**
    * Extract specific fields from the document text.
    * @param ocrText The text extracted from the document
-   * @param fieldNames The fields to extract
+   * @param field The fields to extract
    */
-  async extractFields(ocrText: string, fieldNames: string[]): Promise<FieldExtractionResult[]> {
+  async extractFields(ocrText: string, field: string[]): Promise<FieldExtractionResult[]> {
     this.logger.log('Extracting fields using Bedrock');
 
-    const prompt = `You are an AI data extractor. Extract the following fields from the document text: ${fieldNames.join(', ')}.
+    const prompt = `You are an AI data extractor. Extract the following fields from the document text: ${field.join(', ')}.
     If a field is not found in the text, its value should be null.
     
     Document text:
@@ -98,7 +162,7 @@ export class BedrockService extends IBedrockService {
     {
       "fields": [
         {
-          "fieldName": "Field Name",
+          "field": "Field Name",
           "value": "Extracted value or null",
           "confidence": (number between 0 and 1 indicating confidence)
         }
@@ -127,8 +191,6 @@ export class BedrockService extends IBedrockService {
    * Internal method to invoke Bedrock model and parse JSON.
    */
   private async _invokeModel(prompt: string): Promise<any> {
-    // Note: The payload format depends on the specific model family (e.g. Claude vs Titan).
-    // Assuming Anthropic Claude format for this implementation given its common use in this context.
     const payload = {
       anthropic_version: 'bedrock-2023-05-31',
       max_tokens: 1000,
@@ -152,10 +214,8 @@ export class BedrockService extends IBedrockService {
     const responseBody = new TextDecoder().decode(response.body);
     const parsedBody = JSON.parse(responseBody);
 
-    // Extract JSON from Claude's response text
     const textContent = parsedBody.content?.[0]?.text || '';
-
-    // Sometimes LLMs wrap JSON in markdown blocks despite instructions
+    // SONARQUBE ISSUE: Simplify this regular expression to reduce its runtime, as it has super-linear performance due to backtracking.sonarqube(typescript:S8786)
     const jsonMatch = textContent.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       return JSON.parse(jsonMatch[0]);

@@ -6,6 +6,7 @@ import {
   ManyToOne,
   PrimaryGeneratedColumn,
 } from 'typeorm';
+
 import { randomUUID } from 'node:crypto';
 import { ENTITY } from '../models/general-model.js';
 import DocumentEntity from './document.entity.js';

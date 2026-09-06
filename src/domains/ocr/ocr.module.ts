@@ -11,6 +11,7 @@ import { ExtractionModule } from '../extraction/extraction.module.js';
 import { QueueModule } from '../queue/queue.module.js';
 import { ValidationModule } from '../validation/validation.module.js';
 import { OcrController } from './controllers/ocr.controller.js';
+import { OcrHealthService } from './services/ocr-health.service.js';
 import { IOcrService } from './services/ocr.service.abstract.js';
 import { OcrService } from './services/ocr.service.js';
 
@@ -33,7 +34,8 @@ import { OcrService } from './services/ocr.service.js';
   providers: [
     { provide: IOcrService, useClass: OcrService },
     OcrService,
+    OcrHealthService,
   ],
-  exports: [IOcrService, OcrService],
+  exports: [IOcrService, OcrService, OcrHealthService],
 })
 export class OcrModule {}

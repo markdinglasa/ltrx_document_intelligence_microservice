@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { OCRFailureReason } from '../../../shared/common/ocr-enums.js';
@@ -5,7 +6,29 @@ import DocumentEntity from '../../../shared/infrastructure/database/entities/doc
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
 import { IsNull, Repository } from 'typeorm';
+import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { IValidationService } from './validation.service.abstract.js';
+
+/**
+ * Normalizes a filename by stripping random hex suffixes (e.g. _2ac74bb4),
+ * copy suffixes (e.g. (1)), timestamps, and punctuation.
+ */
+export function normalizeFileName(fileName: string): string {
+  if (!fileName) return '';
+  const lastDot = fileName.lastIndexOf('.');
+  const ext = lastDot !== -1 ? fileName.substring(lastDot).toLowerCase() : '';
+  let base = lastDot !== -1 ? fileName.substring(0, lastDot) : fileName;
+
+  // Strip random hex suffixes like _2ac74bb4 or -d6a810a4 (8 to 32 hex chars)
+  base = base.replace(/[_-][a-f0-9]{8,32}$/i, '');
+  // Strip timestamps like _1725559404388 or _20260905_180311
+  base = base.replace(/[_-]\d{10,14}$/i, '');
+  // Strip copy indicators like " (1)", "_copy", " - Copy"
+  base = base.replace(/\s*\(\d+\)$/i, '');
+  base = base.replace(/[_-]?copy$/i, '');
+
+  return base.trim().toLowerCase() + ext;
+}
 
 @Injectable()
 export class ValidationService extends IValidationService {
@@ -32,10 +55,16 @@ export class ValidationService extends IValidationService {
     requirementId: string,
     transactionServiceId?: string | null,
     incomingFileCount = 1,
+    transactionId?: string | null,
   ): Promise<{ valid: boolean; message?: string }> {
     try {
+      const sanitizedReqId = sanitizeGuid(requirementId);
+      if (!sanitizedReqId) {
+        return { valid: false, message: 'Invalid requirement ID' };
+      }
+
       const requirement = await this.requirementRepository.findOne({
-        where: { id: requirementId, deletedDate: IsNull() },
+        where: { id: sanitizedReqId, deletedDate: IsNull() },
       });
 
       if (!requirement) {
@@ -43,13 +72,21 @@ export class ValidationService extends IValidationService {
       }
 
       // 1. Validate max file count
-      if (requirement.maxFiles && transactionServiceId) {
+      if (requirement.maxFiles && (transactionServiceId || transactionId)) {
+        const whereClause: any = {
+          requirementId: requirement.id,
+          deletedDate: IsNull(),
+        };
+        const sanitizedTxSrvId = sanitizeGuid(transactionServiceId);
+        const sanitizedTxId = sanitizeGuid(transactionId);
+        if (sanitizedTxSrvId) {
+          whereClause.transactionServiceId = sanitizedTxSrvId;
+        } else if (sanitizedTxId) {
+          whereClause.transactionId = sanitizedTxId;
+        }
+
         const existingCount = await this.documentRepository.count({
-          where: {
-            requirementId: requirement.id,
-            transactionServiceId,
-            deletedDate: IsNull(),
-          },
+          where: whereClause,
         });
         const totalAfterUpload = existingCount + incomingFileCount;
         if (totalAfterUpload > requirement.maxFiles) {
@@ -109,12 +146,13 @@ export class ValidationService extends IValidationService {
     requirementId: string,
   ): Promise<{ valid: boolean; message?: string }> {
     try {
-      if (!detectedIdType || !requirementId) {
+      const sanitizedReqId = sanitizeGuid(requirementId);
+      if (!detectedIdType || !sanitizedReqId) {
         return { valid: true };
       }
 
       const requirement = await this.requirementRepository.findOne({
-        where: { id: requirementId, deletedDate: IsNull() },
+        where: { id: sanitizedReqId, deletedDate: IsNull() },
       });
 
       if (!requirement || !requirement.acceptedGovernmentIds) {
@@ -152,16 +190,25 @@ export class ValidationService extends IValidationService {
     transactionId: string,
     requirementId?: string | null,
     serviceId?: string | null,
+    fileBuffer?: Buffer | null,
   ): Promise<{ isDuplicate: boolean; message?: string }> {
     try {
-      // 1. Exact file duplicate check (FileName + FileSize) within transaction
+      const sanitizedTxId = sanitizeGuid(transactionId);
+      const sanitizedReqId = sanitizeGuid(requirementId);
+      const sanitizedServiceId = sanitizeGuid(serviceId);
+
+      // 1a. Exact file duplicate check (FileName + FileSize) within transaction
+      const exactWhere: any = {
+        originalFileName: fileName,
+        fileSize: fileSize,
+        deletedDate: IsNull(),
+      };
+      if (sanitizedTxId) {
+        exactWhere.transactionId = sanitizedTxId;
+      }
+
       const existingDoc = await this.documentRepository.findOne({
-        where: {
-          originalFileName: fileName,
-          fileSize: fileSize,
-          transactionId: transactionId,
-          deletedDate: IsNull(),
-        },
+        where: exactWhere,
       });
 
       if (existingDoc) {
@@ -171,19 +218,44 @@ export class ValidationService extends IValidationService {
         };
       }
 
+      // 1b. Normalized file duplicate check:
+      // If filename has random hash/timestamp suffix (e.g. _2ac74bb4 vs _d6a810a4),
+      // compare normalized base name + exact fileSize within transaction
+      const targetNormalized = normalizeFileName(fileName);
+      const sameSizeWhere: any = {
+        fileSize: fileSize,
+        deletedDate: IsNull(),
+      };
+      if (sanitizedTxId) {
+        sameSizeWhere.transactionId = sanitizedTxId;
+      }
+
+      const sameSizeDocs = await this.documentRepository.find({
+        where: sameSizeWhere,
+      });
+
+      for (const doc of sameSizeDocs) {
+        if (doc.originalFileName && normalizeFileName(doc.originalFileName) === targetNormalized) {
+          return {
+            isDuplicate: true,
+            message: 'The selected file has already been uploaded for this transaction.',
+          };
+        }
+      }
+
       // 2. Requirement / Requirement-Mapping duplicate check within transaction
-      if (requirementId) {
+      if (sanitizedReqId && sanitizedTxId) {
         const existingReqDoc = await this.documentRepository.findOne({
           where: {
-            transactionId: transactionId,
-            requirementId: requirementId,
+            transactionId: sanitizedTxId,
+            requirementId: sanitizedReqId,
             deletedDate: IsNull(),
           },
         });
 
         if (existingReqDoc) {
           const req = await this.requirementRepository.findOne({
-            where: { id: requirementId, deletedDate: IsNull() },
+            where: { id: sanitizedReqId, deletedDate: IsNull() },
           });
           const reqName = req?.name || 'specified';
           return {
@@ -192,32 +264,33 @@ export class ValidationService extends IValidationService {
           };
         }
 
-        if (serviceId) {
+        if (sanitizedServiceId) {
           const mapping = await this.requirementMappingRepo.findOne({
             where: [
-              { sourceRequirementId: requirementId, serviceId: serviceId, deletedDate: IsNull() },
-              { targetRequirementId: requirementId, serviceId: serviceId, deletedDate: IsNull() },
+              { sourceRequirementId: sanitizedReqId, serviceId: sanitizedServiceId, deletedDate: IsNull() },
+              { targetRequirementId: sanitizedReqId, serviceId: sanitizedServiceId, deletedDate: IsNull() },
             ],
           });
 
           if (mapping) {
             const relatedReqId =
-              mapping.sourceRequirementId === requirementId
+              mapping.sourceRequirementId === sanitizedReqId
                 ? mapping.targetRequirementId
                 : mapping.sourceRequirementId;
 
-            if (relatedReqId && relatedReqId !== requirementId) {
+            const sanitizedRelatedReqId = sanitizeGuid(relatedReqId);
+            if (sanitizedRelatedReqId && sanitizedRelatedReqId !== sanitizedReqId) {
               const existingMappedDoc = await this.documentRepository.findOne({
                 where: {
-                  transactionId: transactionId,
-                  requirementId: relatedReqId,
+                  transactionId: sanitizedTxId,
+                  requirementId: sanitizedRelatedReqId,
                   deletedDate: IsNull(),
                 },
               });
 
               if (existingMappedDoc) {
                 const req = await this.requirementRepository.findOne({
-                  where: { id: requirementId, deletedDate: IsNull() },
+                  where: { id: sanitizedReqId, deletedDate: IsNull() },
                 });
                 const reqName = req?.name || 'specified';
                 return {

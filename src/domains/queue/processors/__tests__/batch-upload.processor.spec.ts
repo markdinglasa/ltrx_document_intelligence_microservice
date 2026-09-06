@@ -62,6 +62,7 @@ describe('BatchUploadProcessor', () => {
       create: jest.fn((dto) => ({ id: `doc-${Math.random()}`, ...dto })),
       save: jest.fn((entity) => Promise.resolve(entity)),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
+      count: jest.fn().mockResolvedValue(0),
     };
 
     mockReqRepo = {
@@ -128,6 +129,54 @@ describe('BatchUploadProcessor', () => {
       expect(mockS3Service.uploadFile).toHaveBeenCalledTimes(2);
       expect(mockDocRepo.save).toHaveBeenCalledTimes(2);
       expect(mockOcrQueue.add).toHaveBeenCalledTimes(2);
+    });
+
+    it('should route segment to OTHER_FILES when requirement has reached maxFiles limit', async () => {
+      // Simulate req-1 having reached maxFiles
+      mockReqRepo.findOne.mockImplementation(({ where }: any) => {
+        if (where.id === 'req-1') {
+          return Promise.resolve({ id: 'req-1', name: 'Requirement 1', maxFiles: 1 });
+        }
+        return Promise.resolve({ id: 'req-2', name: 'Requirement 2', maxFiles: 5 });
+      });
+
+      // Existing count is 1 for req-1 (limit reached), 0 for req-2
+      mockDocRepo.count.mockImplementation(({ where }: any) => {
+        if (where.requirementId === 'req-1') return Promise.resolve(1);
+        return Promise.resolve(0);
+      });
+
+      const mockJob = {
+        data: {
+          transactionId: 'tx-100',
+          transactionServiceId: 'tx-srv-100',
+          serviceId: 'srv-1',
+          userId: 'user-1',
+          s3Key: 'composite.pdf',
+          fileName: 'composite.pdf',
+          fileSize: 10000,
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(true);
+      // Segment 1 should be created with category OTHER_FILES and requirementId null
+      expect(mockDocRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          category: 'OTHER_FILES',
+          requirementId: null,
+          notes: expect.stringContaining('Max files (1) limit reached'),
+        }),
+      );
+      // Segment 2 should be created with category REQUIREMENT and requirementId req-2
+      expect(mockDocRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          category: 'REQUIREMENT',
+          requirementId: 'req-2',
+        }),
+      );
     });
 
     it('should gracefully update parent document state on processing failure', async () => {

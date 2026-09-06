@@ -130,7 +130,8 @@ describe('OcrService', () => {
     it('should pass requirementId and serviceId to checkDuplicate and reject duplicate requirement', async () => {
       mockValidationService.checkDuplicate.mockResolvedValueOnce({
         isDuplicate: true,
-        message: "The requirement 'Transfer Certificate of Title' has already been processed for this transaction.",
+        message:
+          "The requirement 'Transfer Certificate of Title' has already been processed for this transaction.",
       });
 
       const dto: ProcessBatchDto = {
@@ -181,10 +182,13 @@ describe('OcrService', () => {
       const result = await service.processReplacement(dto);
 
       expect(result.success).toBe(true);
-      expect(mockDocRepo.update).toHaveBeenCalledWith('doc-failed', expect.objectContaining({
-        ocrProcessed: false,
-        ocrProcessFailedReason: null,
-      }));
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        'doc-failed',
+        expect.objectContaining({
+          ocrProcessed: false,
+          ocrProcessFailedReason: null,
+        }),
+      );
       expect(mockOcrQueue.add).toHaveBeenCalledWith(
         'ocr-job-doc-failed',
         expect.objectContaining({ isReplacement: true }),
@@ -197,7 +201,13 @@ describe('OcrService', () => {
       mockDocRepo.find.mockResolvedValueOnce([
         { id: 'doc-1', ocrProcessed: false, ocrConfidence: 0, ocrProcessFailedReason: null },
         { id: 'doc-2', ocrProcessed: true, ocrConfidence: 95, ocrProcessFailedReason: null },
-        { id: 'doc-3', ocrProcessed: true, ocrConfidence: 0, ocrText: '', ocrProcessFailedReason: 'Blank' },
+        {
+          id: 'doc-3',
+          ocrProcessed: true,
+          ocrConfidence: 0,
+          ocrText: '',
+          ocrProcessFailedReason: 'Blank',
+        },
       ]);
 
       const statuses = await service.getStatus(['doc-1', 'doc-2', 'doc-3']);
@@ -214,8 +224,8 @@ describe('OcrService', () => {
       const existingField = {
         id: 'f-1',
         documentId: 'doc-1',
-        fieldName: 'Title No.',
-        fieldValue: 'OLD-123',
+        field: 'Title No.',
+        value: 'OLD-123',
         isUserModified: false,
       };
       mockExtractedFieldRepo.findOne.mockResolvedValueOnce(existingField);
@@ -230,11 +240,13 @@ describe('OcrService', () => {
       const result = await service.updateField(dto);
 
       expect(result.success).toBe(true);
-      expect(existingField.fieldValue).toBe('NEW-456');
+      expect(existingField.value).toBe('NEW-456');
       expect(existingField.isUserModified).toBe(true);
-      expect(mockAuditTrailService.create).toHaveBeenCalledWith(expect.objectContaining({
-        action: OCRAuditAction.VALUE_UPDATED,
-      }));
+      expect(mockAuditTrailService.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: OCRAuditAction.VALUE_UPDATED,
+        }),
+      );
     });
   });
 
@@ -243,40 +255,44 @@ describe('OcrService', () => {
       await service.removeDocumentOcr('doc-1');
 
       expect(mockExtractionService.deleteFieldsByDocumentId).toHaveBeenCalledWith('doc-1');
-      expect(mockDocRepo.update).toHaveBeenCalledWith('doc-1', expect.objectContaining({
-        ocrProcessed: false,
-        ocrText: '',
-      }));
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        'doc-1',
+        expect.objectContaining({
+          ocrProcessed: false,
+          ocrText: '',
+        }),
+      );
     });
   });
 
   describe('handleReExecution', () => {
     it('should keep user modified values when overwrite=false (AC 38, 63)', async () => {
       mockExtractionService.getFieldsByDocumentId.mockResolvedValueOnce([
-        { fieldName: 'Title No.', fieldValue: 'MANUAL-123', isUserModified: true },
+        { field: 'Title No.', value: 'MANUAL-123', isUserModified: true },
       ]);
 
-      const newFields = [
-        { fieldName: 'Title No.', value: 'OCR-NEW-999', confidence: 0.95 },
-      ];
+      const newFields = [{ fieldName: 'Title No.', value: 'OCR-NEW-999', confidence: 0.95 }];
 
       const saved = await service.handleReExecution('doc-1', newFields, false);
 
-      expect(saved[0].fieldValue).toBe('MANUAL-123');
+      expect(saved[0].value).toBe('MANUAL-123');
       expect(saved[0].isUserModified).toBe(true);
     });
 
     it('should overwrite user modified values when overwrite=true (AC 37, 62)', async () => {
-      const existing = { fieldName: 'Title No.', fieldValue: 'MANUAL-123', isUserModified: true, confidence: 0 };
+      const existing = {
+        field: 'Title No.',
+        value: 'MANUAL-123',
+        isUserModified: true,
+        confidence: 0,
+      };
       mockExtractionService.getFieldsByDocumentId.mockResolvedValueOnce([existing]);
 
-      const newFields = [
-        { fieldName: 'Title No.', value: 'OCR-NEW-999', confidence: 0.95 },
-      ];
+      const newFields = [{ fieldName: 'Title No.', value: 'OCR-NEW-999', confidence: 0.95 }];
 
       const saved = await service.handleReExecution('doc-1', newFields, true);
 
-      expect(existing.fieldValue).toBe('OCR-NEW-999');
+      expect(existing.value).toBe('OCR-NEW-999');
       expect(existing.isUserModified).toBe(false);
       expect(existing.confidence).toBe(0.95);
     });

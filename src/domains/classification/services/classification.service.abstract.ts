@@ -1,5 +1,5 @@
 export interface ClassificationResult {
-  requirementId: string;
+  requirementId: string | null;
   requirementName: string;
   confidence: number;
 }

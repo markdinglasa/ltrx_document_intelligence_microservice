@@ -7,6 +7,7 @@ export abstract class IValidationService {
     requirementId: string,
     transactionServiceId?: string | null,
     incomingFileCount?: number,
+    transactionId?: string | null,
   ): Promise<{ valid: boolean; message?: string }>;
 
   /** Validates detected government ID type against requirement.acceptedGovernmentIds. */
@@ -22,6 +23,7 @@ export abstract class IValidationService {
     transactionId: string,
     requirementId?: string | null,
     serviceId?: string | null,
+    fileBuffer?: Buffer | null,
   ): Promise<{ isDuplicate: boolean; message?: string }>;
 
   /** Pre-checks for unreadable conditions (blank buffer, encrypted PDF, unsupported format). */

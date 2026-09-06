@@ -4,7 +4,7 @@ import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Job } from 'bullmq';
 import { randomUUID } from 'node:crypto';
-import { Repository } from 'typeorm';
+import { IsNull, Not, Repository } from 'typeorm';
 import {
   OCR_MODULE_NAME,
   OCR_PROCESSING_QUEUE,
@@ -23,6 +23,7 @@ import RequirementEntity from '../../../shared/infrastructure/database/entities/
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
+import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { OcrJobData } from '../ocr-queue.constants.js';
 @Processor(OCR_PROCESSING_QUEUE)
 export class OcrProcessor extends WorkerHost {
@@ -45,6 +46,7 @@ export class OcrProcessor extends WorkerHost {
     super();
   }
 
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 19 to the 15 allowed. [+15 locations]
   async process(job: Job<OcrJobData>): Promise<any> {
     const {
       documentId,
@@ -58,11 +60,13 @@ export class OcrProcessor extends WorkerHost {
 
     this.logger.log(`Starting OCR processing for documentId=${documentId}, file=${fileName}`);
 
-    let activeRequirementId = initialRequirementId;
+    let activeRequirementId = sanitizeGuid(initialRequirementId);
     let requirementName = 'Unknown Requirement';
 
-    if (activeRequirementId) {
-      const req = await this.requirementRepo.findOne({ where: { id: activeRequirementId } });
+    if (activeRequirementId && isValidGuid(activeRequirementId)) {
+      const req = await this.requirementRepo.findOne({
+        where: { id: activeRequirementId, deletedDate: IsNull() },
+      });
       if (req) {
         requirementName = req.name;
       }
@@ -79,8 +83,7 @@ export class OcrProcessor extends WorkerHost {
         job.data.fileType,
       );
       if (!unreadableCheck.isReadable) {
-        const failureReason =
-          unreadableCheck.failureReason || OCRFailureReason.UNSUPPORTED_CONTENT;
+        const failureReason = unreadableCheck.failureReason || OCRFailureReason.UNSUPPORTED_CONTENT;
         this.logger.warn(`Document ${documentId} is unreadable: ${failureReason}`);
 
         await this.handleUnreadableDocument(
@@ -144,7 +147,7 @@ export class OcrProcessor extends WorkerHost {
         throw ocrError;
       }
 
-      if (!ocrResult || !ocrResult.text || ocrResult.text.trim().length === 0) {
+      if (!ocrResult?.text || ocrResult.text.trim().length === 0) {
         const failureReason = OCRFailureReason.TEXT_EXTRACTION_FAILED;
         await this.handleUnreadableDocument(
           documentId,
@@ -164,13 +167,17 @@ export class OcrProcessor extends WorkerHost {
       }
 
       // 4. Document Classification (if not already classified)
-      if (!activeRequirementId && serviceId) {
+      if (!activeRequirementId && serviceId && isValidGuid(serviceId)) {
         const classification = await this.classificationService.classifyDocument(
           ocrResult.text,
           serviceId,
         );
-        if (classification) {
-          activeRequirementId = classification.requirementId;
+        if (
+          classification &&
+          classification.requirementId &&
+          isValidGuid(classification.requirementId)
+        ) {
+          activeRequirementId = sanitizeGuid(classification.requirementId);
           requirementName = classification.requirementName;
           await this.documentRepo.update(documentId, {
             requirementId: activeRequirementId,
@@ -178,9 +185,69 @@ export class OcrProcessor extends WorkerHost {
         }
       }
 
+      // 4b. Post-Classification Duplicate & MaxFiles Guard:
+      // If the requirement already reached its maxFiles limit, route to Other Files and skip duplicate extraction
+      if (activeRequirementId && isValidGuid(activeRequirementId)) {
+        const requirement = await this.requirementRepo.findOne({
+          where: { id: activeRequirementId, deletedDate: IsNull() },
+        });
+        const maxFiles = requirement?.maxFiles ?? 1;
+
+        const existingActiveCount = await this.documentRepo.count({
+          where: {
+            transactionId,
+            requirementId: activeRequirementId,
+            id: Not(documentId),
+            deletedDate: IsNull(),
+          },
+        });
+
+        if (existingActiveCount >= maxFiles) {
+          const failureReason = `Requirement '${requirementName}' has already reached its maximum allowed file(s) (${maxFiles}).`;
+          this.logger.warn(
+            `Document ${documentId} for transaction ${transactionId} exceeds maxFiles (${maxFiles}) for requirement '${requirementName}'. Re-routing to Other Files and skipping duplicate extraction.`,
+          );
+
+          await this.documentRepo.update(documentId, {
+            category: 'OTHER_FILES',
+            requirementId: null,
+            ocrProcessed: true,
+            ocrText: ocrResult.text.substring(0, 255),
+            ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
+            ocrProcessFailedReason: failureReason,
+            notes: failureReason,
+            ocrProcessedDate: new Date(),
+          });
+
+          await this.ocrHistoryRepo.save(
+            this.ocrHistoryRepo.create({
+              id: randomUUID().toUpperCase(),
+              documentId,
+              userId,
+              status: OCRHistoryStatus.FAILED_VALIDATION,
+              response: null,
+              payload: JSON.stringify({ fileName, s3Key, requirementId: activeRequirementId }),
+              errorMessage: failureReason,
+              timestamp: new Date(),
+            }),
+          );
+
+          return {
+            success: false,
+            status: OCRStatus.PROCESSING_FAILED,
+            failureReason,
+          };
+        }
+      }
+
       // 5. Field Extraction
-      let extractedFields: { fieldName: string; value: string | null; confidence: number }[] = [];
-      if (activeRequirementId && serviceId) {
+      let extractedFields: { field: string; value: string | null; confidence: number }[] = [];
+      if (
+        activeRequirementId &&
+        isValidGuid(activeRequirementId) &&
+        serviceId &&
+        isValidGuid(serviceId)
+      ) {
         extractedFields = await this.extractionService.extractFields(
           ocrResult.text,
           activeRequirementId,
@@ -284,6 +351,7 @@ export class OcrProcessor extends WorkerHost {
     }
   }
 
+  // SONARQUBE ISSUE: Async method 'handleUnreadableDocument' has too many parameters (8). Maximum allowed is 7.
   private async handleUnreadableDocument(
     documentId: string,
     userId: string,
@@ -304,7 +372,12 @@ export class OcrProcessor extends WorkerHost {
     });
 
     // 2. Create blank configured fields if requirement is known
-    if (requirementId && serviceId) {
+    if (
+      requirementId &&
+      isValidGuid(requirementId) &&
+      serviceId &&
+      isValidGuid(serviceId)
+    ) {
       const blankFields = await this.extractionService.extractFields('', requirementId, serviceId);
       if (blankFields && blankFields.length > 0) {
         await this.extractionService.saveExtractedFields(documentId, blankFields);

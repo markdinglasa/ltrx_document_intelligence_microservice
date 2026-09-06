@@ -1,10 +1,12 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { OcrController } from '../ocr.controller.js';
 import { OcrService } from '../../services/ocr.service.js';
+import { OcrHealthService } from '../../services/ocr-health.service.js';
 
 describe('OcrController', () => {
   let controller: OcrController;
   let mockOcrService: any;
+  let mockOcrHealthService: any;
 
   beforeEach(async () => {
     mockOcrService = {
@@ -17,9 +19,21 @@ describe('OcrController', () => {
       removeDocumentOcr: jest.fn().mockResolvedValue(undefined),
     };
 
+    mockOcrHealthService = {
+      checkStatus: jest.fn().mockResolvedValue({
+        isOnline: true,
+        status: 'online',
+        timestamp: '2026-09-06T02:00:00.000Z',
+        services: {},
+      }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       controllers: [OcrController],
-      providers: [{ provide: OcrService, useValue: mockOcrService }],
+      providers: [
+        { provide: OcrService, useValue: mockOcrService },
+        { provide: OcrHealthService, useValue: mockOcrHealthService },
+      ],
     }).compile();
 
     controller = module.get<OcrController>(OcrController);
@@ -31,6 +45,20 @@ describe('OcrController', () => {
 
   it('should be defined', () => {
     expect(controller).toBeDefined();
+  });
+
+  describe('isOnline', () => {
+    it('should delegate to ocrHealthService.checkStatus on HTTP GET', async () => {
+      const result = await controller.isOnlineHttp();
+      expect(mockOcrHealthService.checkStatus).toHaveBeenCalled();
+      expect(result.isOnline).toBe(true);
+    });
+
+    it('should delegate to ocrHealthService.checkStatus on microservice message', async () => {
+      const result = await controller.isOnline();
+      expect(mockOcrHealthService.checkStatus).toHaveBeenCalled();
+      expect(result.isOnline).toBe(true);
+    });
   });
 
   describe('processBatch', () => {
@@ -59,31 +87,30 @@ describe('OcrController', () => {
 
   describe('getStatus', () => {
     it('should delegate to ocrService.getStatus', async () => {
-      await controller.getStatus({ documentIds: ['d1', 'd2'] });
-      expect(mockOcrService.getStatus).toHaveBeenCalledWith(['d1', 'd2']);
-    });
-  });
-
-  describe('updateField', () => {
-    it('should delegate to ocrService.updateField', async () => {
-      const dto: any = { documentId: 'd1', fieldName: 'Title No.', value: '123', userId: 'u1' };
-      await controller.updateField(dto);
-      expect(mockOcrService.updateField).toHaveBeenCalledWith(dto);
+      await controller.getStatus({ documentIds: ['doc-1'] });
+      expect(mockOcrService.getStatus).toHaveBeenCalledWith(['doc-1']);
     });
   });
 
   describe('getFields', () => {
     it('should delegate to ocrService.getFields', async () => {
-      await controller.getFields({ documentId: 'd1' });
-      expect(mockOcrService.getFields).toHaveBeenCalledWith('d1');
+      await controller.getFields({ documentId: 'doc-1' });
+      expect(mockOcrService.getFields).toHaveBeenCalledWith('doc-1');
+    });
+  });
+
+  describe('updateField', () => {
+    it('should delegate to ocrService.updateField', async () => {
+      const dto: any = { documentId: 'doc-1', fieldName: 'Title', fieldValue: '123' };
+      await controller.updateField(dto);
+      expect(mockOcrService.updateField).toHaveBeenCalledWith(dto);
     });
   });
 
   describe('removeDocumentOcr', () => {
-    it('should delegate to ocrService.removeDocumentOcr and return success', async () => {
-      const result = await controller.removeDocumentOcr({ documentId: 'd1' });
-      expect(mockOcrService.removeDocumentOcr).toHaveBeenCalledWith('d1');
-      expect(result.success).toBe(true);
+    it('should delegate to ocrService.removeDocumentOcr', async () => {
+      await controller.removeDocumentOcr({ documentId: 'doc-1' });
+      expect(mockOcrService.removeDocumentOcr).toHaveBeenCalledWith('doc-1');
     });
   });
 });

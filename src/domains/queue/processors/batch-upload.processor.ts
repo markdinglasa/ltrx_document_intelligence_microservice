@@ -123,21 +123,47 @@ export class BatchUploadProcessor extends WorkerHost {
 
         await this.s3Service.uploadFile(splitKey, split.buffer, 'application/pdf');
 
+        let finalCategory = 'REQUIREMENT';
+        let finalRequirementId: string | null = groupInfo.requirementId || null;
+        let notes: string | null = null;
+
+        // Enforce maxFiles validation: if requirement already reached its limit, route to Other Files
+        if (groupInfo.requirementId) {
+          const maxFiles = requirement?.maxFiles ?? 1;
+          const currentCount = await this.documentRepo.count({
+            where: {
+              transactionId,
+              requirementId: groupInfo.requirementId,
+              deletedDate: IsNull(),
+            },
+          });
+
+          if (currentCount >= maxFiles) {
+            this.logger.warn(
+              `Requirement '${requirement?.name || split.label}' has reached its max files limit (${maxFiles}) for transaction ${transactionId}. Routing segment to Other Files.`,
+            );
+            finalCategory = 'OTHER_FILES';
+            finalRequirementId = null;
+            notes = `Max files (${maxFiles}) limit reached for requirement '${requirement?.name || split.label}'. Placed in Other Files.`;
+          }
+        }
+
         const newDoc = this.documentRepo.create({
           fileURL: splitKey,
-          category: 'REQUIREMENT',
+          category: finalCategory,
           userId,
           fileSize: split.buffer.length,
           originalFileName: formattedFileName,
           transactionId,
           transactionServiceId: transactionServiceId || null,
-          requirementId: groupInfo.requirementId,
+          requirementId: finalRequirementId,
           type: 'application/pdf',
           isOCR: true,
           ocrProcessed: false,
           ocrText: '',
           ocrConfidence: 0,
           ocrProcessFailedReason: null,
+          notes,
           ocrProcessedDate: new Date(),
         });
 
@@ -155,7 +181,7 @@ export class BatchUploadProcessor extends WorkerHost {
           fileName: savedDoc.originalFileName || formattedFileName,
           fileSize: savedDoc.fileSize,
           fileType: 'application/pdf',
-          requirementId: groupInfo.requirementId,
+          requirementId: finalRequirementId,
           requirementName: split.label,
         });
       }

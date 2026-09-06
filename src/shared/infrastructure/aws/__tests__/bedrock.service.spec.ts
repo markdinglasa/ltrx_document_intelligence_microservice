@@ -104,6 +104,65 @@ describe('BedrockService', () => {
     });
   });
 
+  describe('classifyMultiPageDocument', () => {
+    it('should classify and group multi-page document into requirement groups', async () => {
+      const claudeResponse = {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              groups: [
+                {
+                  requirementName: 'Deed of Absolute Sale',
+                  pages: [1, 2],
+                  confidence: 0.96,
+                },
+                {
+                  requirementName: 'Official Receipt',
+                  pages: [3],
+                  confidence: 0.92,
+                },
+              ],
+            }),
+          },
+        ],
+      };
+
+      const responseUint8 = new TextEncoder().encode(JSON.stringify(claudeResponse));
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: responseUint8,
+      });
+
+      const pages = [
+        { pageNumber: 1, text: 'DEED OF ABSOLUTE SALE Page 1' },
+        { pageNumber: 2, text: 'ACKNOWLEDGMENT Page 2' },
+        { pageNumber: 3, text: 'OFFICIAL RECEIPT Page 3' },
+      ];
+
+      const result = await service.classifyMultiPageDocument(pages, [
+        'Deed of Absolute Sale',
+        'Official Receipt',
+      ]);
+
+      expect(result).toHaveLength(2);
+      expect(result[0]).toEqual({
+        requirementName: 'Deed of Absolute Sale',
+        pages: [1, 2],
+        confidence: 0.96,
+      });
+      expect(result[1]).toEqual({
+        requirementName: 'Official Receipt',
+        pages: [3],
+        confidence: 0.92,
+      });
+    });
+
+    it('should return empty array when pages are empty', async () => {
+      const result = await service.classifyMultiPageDocument([], ['Deed of Absolute Sale']);
+      expect(result).toEqual([]);
+    });
+  });
+
   describe('extractFields', () => {
     it('should extract specific fields from document text', async () => {
       const claudeResponse = {
