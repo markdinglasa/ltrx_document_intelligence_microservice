@@ -266,6 +266,7 @@ export class BatchUploadProcessor extends WorkerHost {
           transactionId,
           transactionServiceId: transactionServiceId || null,
           requirementId: finalRequirementId,
+          parentDocumentId: job.data.documentId || null,
           type: 'application/pdf',
           isOCR: true,
           ocrProcessed: false,
@@ -309,6 +310,7 @@ export class BatchUploadProcessor extends WorkerHost {
           fileType: 'application/pdf',
           requirementId: finalRequirementId,
           requirementName: split.label,
+          parentDocumentId: job.data.documentId || null,
         });
       }
 

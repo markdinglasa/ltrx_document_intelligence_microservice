@@ -33,6 +33,9 @@ export default class DocumentEntity extends LineEntity {
   @Column({ name: 'RequirementId', type: 'varchar', nullable: true }) // FileCategory
   requirementId?: string | null; // child requirement, fk to requirement
 
+  @Column({ name: 'ParentDocumentId', type: 'varchar', nullable: true })
+  parentDocumentId?: string | null;
+
   @Column({ name: 'Type', type: 'varchar', length: 255, nullable: false }) // FileType
   type!: string;
 
@@ -108,6 +111,17 @@ export default class DocumentEntity extends LineEntity {
   })
   @JoinColumn({ name: 'CreatedBy', referencedColumnName: 'id' })
   createdByUser?: UserEntity;
+
+  @ManyToOne(() => DocumentEntity, (doc) => doc.childDocuments, {
+    eager: false,
+  })
+  @JoinColumn({ name: 'ParentDocumentId', referencedColumnName: 'id' })
+  parentDocument?: DocumentEntity;
+
+  @OneToMany(() => DocumentEntity, (doc) => doc.parentDocument, {
+    eager: false,
+  })
+  childDocuments?: DocumentEntity[];
 
   @OneToMany(() => ExtractedFieldEntity, (extractedFields) => extractedFields.document, {
     eager: false,

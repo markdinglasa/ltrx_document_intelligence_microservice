@@ -1,8 +1,8 @@
 // @ts-ignore
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Job } from 'bullmq';
+import { Job, Queue } from 'bullmq';
 import { randomUUID } from 'node:crypto';
 import { IsNull, Not, Repository } from 'typeorm';
 import {
@@ -41,6 +41,8 @@ export class OcrProcessor extends WorkerHost {
     private readonly extractionService: ExtractionService,
     private readonly auditTrailService: AuditTrailService,
     private readonly classificationAuditService: ClassificationAuditService,
+    @InjectQueue('notify_single_queue')
+    private readonly notificationQueue: Queue,
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
     @InjectRepository(RequirementEntity)
@@ -463,6 +465,26 @@ export class OcrProcessor extends WorkerHost {
         result: AuditTrailStatus.SUCCESS,
       });
 
+      // 9. Emit per-document OCR_STATUS_UPDATE so the frontend progress widget updates this item
+      try {
+        await this.notificationQueue.add('ocr_status_update', {
+          triggerUserId: userId,
+          payload: {
+            userId,
+            type: 'OCR_STATUS_UPDATE',
+            event: 'OCR_STATUS_UPDATE',
+            documentId,
+            fileName: finalFileName,
+            status: 'Completed',
+            message: `OCR processing completed for ${finalFileName}`,
+            details: null,
+            link: null,
+          },
+        });
+      } catch (emitErr: any) {
+        this.logger.warn(`Failed to emit per-document OCR_STATUS_UPDATE for ${documentId}: ${emitErr.message}`);
+      }
+
       this.logger.log(`OCR processing completed successfully for documentId=${documentId}`);
       return {
         success: true,
@@ -510,8 +532,67 @@ export class OcrProcessor extends WorkerHost {
         result: AuditTrailStatus.ERROR,
       });
 
+      // Emit per-document OCR_STATUS_UPDATE for error so the frontend widget updates this item
+      try {
+        await this.notificationQueue.add('ocr_status_update', {
+          triggerUserId: userId,
+          payload: {
+            userId,
+            type: 'OCR_STATUS_UPDATE',
+            event: 'OCR_STATUS_UPDATE',
+            documentId,
+            fileName,
+            status: 'Error',
+            message: `OCR processing failed: ${error.message}`,
+            details: null,
+            link: null,
+          },
+        });
+      } catch (emitErr: any) {
+        this.logger.warn(`Failed to emit per-document OCR_STATUS_UPDATE error for ${documentId}: ${emitErr.message}`);
+      }
+
       // Re-throw so BullMQ can handle retry/DLQ if configured, but document is preserved
       throw error;
+    } finally {
+      if (job.data.parentDocumentId) {
+        await this.checkAndEmitParentCompletion(job.data.parentDocumentId, userId, transactionId);
+      }
+    }
+  }
+
+  private async checkAndEmitParentCompletion(
+    parentDocumentId: string,
+    userId: string,
+    transactionId: string
+  ): Promise<void> {
+    try {
+      const pendingSiblingsCount = await this.documentRepo.count({
+        where: { parentDocumentId, ocrProcessed: false, deletedDate: IsNull() },
+      });
+
+      if (pendingSiblingsCount === 0) {
+        this.logger.log(`All child documents for parent ${parentDocumentId} are processed. Emitting Completion event.`);
+        
+        await this.documentRepo.update(parentDocumentId, {
+          ocrProcessed: true,
+          ocrProcessedDate: new Date(),
+          notes: 'OCR - Completed',
+        });
+
+        await this.notificationQueue.add('mismatch_notification', {
+          triggerUserId: userId,
+          payload: {
+            userId,
+            type: 'OCR_STATUS_UPDATE',
+            documentId: parentDocumentId,
+            status: 'Completed',
+            message: 'All documentary requirements have been successfully classified and extracted.',
+          },
+        });
+      }
+    } catch (err: any) {
+      this.logger.error(`Error checking parent document completion for ${parentDocumentId}: ${err.message}`);
     }
   }
 
