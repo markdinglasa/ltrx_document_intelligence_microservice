@@ -3,6 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { BedrockService } from '../../../../shared/infrastructure/aws/bedrock.service.js';
 import RequirementMappingEntity from '../../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
 import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
+import ServiceChecklistEntity from '../../../../shared/infrastructure/database/entities/service-checklist.entity.js';
 import { ClassificationService } from '../classification.service.js';
 
 describe('ClassificationService', () => {
@@ -10,6 +11,7 @@ describe('ClassificationService', () => {
   let mockBedrockService: any;
   let mockReqMappingRepo: any;
   let mockReqRepo: any;
+  let mockServiceChecklistRepo: any;
 
   const MOCK_SERVICE_ID = '825585DE-714C-41DC-A8A7-7E3513F8F20E';
   const MOCK_REQ_ID_1 = 'AC5E56D5-53A3-4790-9F14-F31B95F2EC66';
@@ -23,12 +25,17 @@ describe('ClassificationService', () => {
       classifyMultiPageDocument: jest.fn(),
     };
 
+    mockServiceChecklistRepo = {
+      find: jest.fn().mockResolvedValue([]),
+    };
+
     mockReqMappingRepo = {
-      find: jest.fn(),
+      find: jest.fn().mockResolvedValue([]),
     };
 
     mockReqRepo = {
       findOne: jest.fn(),
+      find: jest.fn().mockResolvedValue([]),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -37,6 +44,7 @@ describe('ClassificationService', () => {
         { provide: BedrockService, useValue: mockBedrockService },
         { provide: getRepositoryToken(RequirementMappingEntity), useValue: mockReqMappingRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
+        { provide: getRepositoryToken(ServiceChecklistEntity), useValue: mockServiceChecklistRepo },
       ],
     }).compile();
 
@@ -52,18 +60,33 @@ describe('ClassificationService', () => {
   });
 
   describe('classifyDocument', () => {
-    it('should dynamically fetch mappings and classify text using Bedrock', async () => {
-      mockReqMappingRepo.find.mockResolvedValueOnce([
-        { sourceRequirementId: MOCK_REQ_ID_1, serviceId: MOCK_SERVICE_ID },
-        { sourceRequirementId: MOCK_REQ_ID_2, serviceId: MOCK_SERVICE_ID },
+    it('should fetch candidates from ServiceChecklistEntity with prompt guidelines and classify text', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_ID_1,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale (notarized)',
+            type: 'DOCUMENT',
+            isActive: true,
+            classificationPrompt: 'Custom prompt for Deed of Sale',
+          },
+        },
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_ID_2,
+            requirementCode: 'TTR-REQ-001',
+            name: 'Transfer Certificate of Title',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
       ]);
 
-      mockReqRepo.findOne
-        .mockResolvedValueOnce({ id: MOCK_REQ_ID_1, name: 'Deed of Absolute Sale' })
-        .mockResolvedValueOnce({ id: MOCK_REQ_ID_2, name: 'Transfer Certificate of Title' });
-
       mockBedrockService.classifyDocument.mockResolvedValueOnce({
-        requirementName: 'Deed of Absolute Sale',
+        requirementName: 'Deed of Absolute Sale (notarized)',
         confidence: 0.96,
       });
 
@@ -74,18 +97,107 @@ describe('ClassificationService', () => {
 
       expect(result).toEqual({
         requirementId: MOCK_REQ_ID_1,
-        requirementName: 'Deed of Absolute Sale',
+        requirementName: 'Deed of Absolute Sale (notarized)',
         confidence: 0.96,
       });
 
       expect(mockBedrockService.classifyDocument).toHaveBeenCalledWith(
         expect.any(String),
-        ['Deed of Absolute Sale', 'Transfer Certificate of Title'],
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: MOCK_REQ_ID_1,
+            name: 'Deed of Absolute Sale (notarized)',
+            code: 'TTR-REQ-003',
+            prompt: 'Custom prompt for Deed of Sale',
+          }),
+          expect.objectContaining({
+            id: MOCK_REQ_ID_2,
+            name: 'Transfer Certificate of Title',
+            code: 'TTR-REQ-001',
+            prompt: expect.stringContaining('Land Registration Authority'),
+          }),
+        ]),
+        undefined,
       );
     });
 
-    it('should return null when no mappings found for the service', async () => {
+    it('should pass classification context (buyer and seller names) to Bedrock', async () => {
+      const mockBuyerId = '6045E1E9-D39D-42BD-B2F8-E9BC482F6D17';
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: mockBuyerId,
+            requirementCode: 'TTR-REQ-013',
+            name: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+        confidence: 0.98,
+      });
+
+      const context = { buyerName: 'Juan Dela Cruz', sellerName: 'Maria Santos' };
+      const result = await service.classifyDocument('PASSPORT: Juan Dela Cruz...', MOCK_SERVICE_ID, context);
+
+      expect(result?.requirementId).toBe(mockBuyerId);
+      expect(mockBedrockService.classifyDocument).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Array),
+        context,
+      );
+    });
+
+    it('should fallback to RequirementMappingEntity if ServiceChecklist is empty', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([]);
+      mockReqMappingRepo.find.mockResolvedValueOnce([
+        { sourceRequirementId: MOCK_REQ_ID_1, serviceId: MOCK_SERVICE_ID },
+      ]);
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: MOCK_REQ_ID_1,
+        name: 'Deed of Absolute Sale',
+        type: 'DOCUMENT',
+        isActive: true,
+      });
+
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Deed of Absolute Sale',
+        confidence: 0.95,
+      });
+
+      const result = await service.classifyDocument('DEED...', MOCK_SERVICE_ID);
+      expect(result?.requirementId).toBe(MOCK_REQ_ID_1);
+    });
+
+    it('should fallback to all active DOCUMENT requirements if checklist and mappings are empty', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([]);
       mockReqMappingRepo.find.mockResolvedValueOnce([]);
+      mockReqRepo.find.mockResolvedValueOnce([
+        {
+          id: MOCK_REQ_ID_1,
+          name: 'Deed of Absolute Sale',
+          type: 'DOCUMENT',
+          isActive: true,
+        },
+      ]);
+
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Deed of Absolute Sale',
+        confidence: 0.95,
+      });
+
+      const result = await service.classifyDocument('DEED...', MOCK_SERVICE_ID);
+      expect(result?.requirementId).toBe(MOCK_REQ_ID_1);
+    });
+
+    it('should return null when no requirements exist at all', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([]);
+      mockReqMappingRepo.find.mockResolvedValueOnce([]);
+      mockReqRepo.find.mockResolvedValueOnce([]);
 
       const result = await service.classifyDocument('Some text', 'A0000000-0000-0000-0000-000000000000');
       expect(result).toBeNull();
@@ -94,20 +206,35 @@ describe('ClassificationService', () => {
     it('should return null early when serviceId is an invalid GUID', async () => {
       const result = await service.classifyDocument('Some text', 'invalid-guid');
       expect(result).toBeNull();
+      expect(mockServiceChecklistRepo.find).not.toHaveBeenCalled();
       expect(mockReqMappingRepo.find).not.toHaveBeenCalled();
     });
   });
 
   describe('classifyMultiPageDocument', () => {
     it('should use Bedrock multi-page classification and group pages into unified document', async () => {
-      mockReqMappingRepo.find.mockResolvedValue([
-        { sourceRequirementId: MOCK_REQ_DOAS, serviceId: MOCK_SERVICE_ID },
-        { sourceRequirementId: MOCK_REQ_RECEIPT, serviceId: MOCK_SERVICE_ID },
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_DOAS,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_RECEIPT,
+            requirementCode: 'TTR-REQ-015',
+            name: 'Official Receipt',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
       ]);
-
-      mockReqRepo.findOne
-        .mockResolvedValueOnce({ id: MOCK_REQ_DOAS, name: 'Deed of Absolute Sale' })
-        .mockResolvedValueOnce({ id: MOCK_REQ_RECEIPT, name: 'Official Receipt' });
 
       mockBedrockService.classifyMultiPageDocument.mockResolvedValueOnce([
         { requirementName: 'Deed of Absolute Sale', pages: [1, 2], confidence: 0.96 },
@@ -138,11 +265,18 @@ describe('ClassificationService', () => {
     });
 
     it('should consolidate multiple groups of the same requirement into one multi-page group', async () => {
-      mockReqMappingRepo.find.mockResolvedValue([
-        { sourceRequirementId: MOCK_REQ_DOAS, serviceId: MOCK_SERVICE_ID },
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_DOAS,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
       ]);
-
-      mockReqRepo.findOne.mockResolvedValue({ id: MOCK_REQ_DOAS, name: 'Deed of Absolute Sale' });
 
       // Bedrock returned 2 separate groups for the same requirement
       mockBedrockService.classifyMultiPageDocument.mockResolvedValueOnce([
@@ -165,11 +299,18 @@ describe('ClassificationService', () => {
     });
 
     it('should fallback to continuation heuristics when page 2 acknowledgment is unclassified', async () => {
-      mockReqMappingRepo.find.mockResolvedValue([
-        { sourceRequirementId: MOCK_REQ_DOAS, serviceId: MOCK_SERVICE_ID },
+      mockServiceChecklistRepo.find.mockResolvedValue([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_DOAS,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
       ]);
-
-      mockReqRepo.findOne.mockResolvedValue({ id: MOCK_REQ_DOAS, name: 'Deed of Absolute Sale' });
 
       // Bedrock multi-page returns empty, triggering fallback
       mockBedrockService.classifyMultiPageDocument.mockResolvedValueOnce([]);

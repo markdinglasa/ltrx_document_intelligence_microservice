@@ -3,13 +3,21 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 import {
+  ClassificationContext,
   ClassificationResult,
   FieldExtractionResult,
   IBedrockService,
   MultiPageGroupResult,
+  RequirementCandidate,
 } from './bedrock.service.abstract.js';
 
-export type { ClassificationResult, FieldExtractionResult, MultiPageGroupResult };
+export type {
+  ClassificationContext,
+  ClassificationResult,
+  FieldExtractionResult,
+  MultiPageGroupResult,
+  RequirementCandidate,
+};
 
 function isNullOrUndefined(field: { value: string | null }): string | null {
   return field.value === null ? null : String(field.value).trim();
@@ -46,33 +54,47 @@ export class BedrockService extends IBedrockService {
   }
 
   /**
-   * Classify document text into one of the provided requirement names.
+   * Classify document text into one of the provided requirement names or candidates.
    * @param ocrText The text extracted from the document
-   * @param requirementNames Allowed categories
+   * @param candidates Allowed categories or candidate definitions
+   * @param context Optional transaction parties context for disambiguation
    */
   async classifyDocument(
     ocrText: string,
-    requirementNames: string[],
+    candidates: (RequirementCandidate | string)[],
+    context?: ClassificationContext,
   ): Promise<ClassificationResult | null> {
     this.logger.log('Classifying document using Bedrock');
 
-    const prompt = `You are an AI document classifier. Based on the following document text, classify it into exactly one of these categories: ${requirementNames.join(', ')}.
-    If it does not match any, choose the closest one or return null if completely unrelated.
-    
-    Document text:
-    ${ocrText}
-    
-    Respond STRICTLY in the following JSON format without any markdown or extra text:
-    {
-      "requirementName": "Name of the requirement from the list",
-      "confidence": (number between 0 and 1 indicating confidence)
-    }`;
+    if (!candidates || candidates.length === 0) {
+      return null;
+    }
+
+    const normalized = this.normalizeCandidates(candidates);
+    const candidateList = this.formatCandidateList(normalized);
+    const contextSection = this.formatContextSection(context);
+
+    const prompt = `You are an expert AI document classifier for Philippine real estate and legal documents.
+Based on the following document text, classify it into exactly one of the allowed categories.
+
+Allowed Document Categories:
+${candidateList}
+${contextSection}
+Document text:
+${ocrText}
+
+Respond STRICTLY in the following JSON format without any markdown or extra text:
+{
+  "requirementName": "Exact name of the requirement from Allowed Document Categories",
+  "confidence": (number between 0 and 1 indicating confidence)
+}`;
 
     try {
       const responseJson = await this._invokeModel(prompt);
       if (responseJson?.requirementName) {
+        const resolvedName = this.matchCandidateName(responseJson.requirementName, normalized);
         return {
-          requirementName: responseJson.requirementName,
+          requirementName: resolvedName,
           confidence: responseJson.confidence || 0,
         };
       }
@@ -88,26 +110,38 @@ export class BedrockService extends IBedrockService {
    * Gives the LLM global context of all pages so continuation pages (e.g. Deed of Sale page 2 acknowledgment)
    * are grouped into the same requirement file rather than fragmented.
    * @param pages The pages with their page number and OCR text
-   * @param requirementNames Allowed categories
+   * @param candidates Allowed categories or candidate definitions with guidelines
+   * @param context Optional transaction parties context for Buyer vs Seller disambiguation
    */
   async classifyMultiPageDocument(
     pages: { pageNumber: number; text: string }[],
-    requirementNames: string[],
+    candidates: (RequirementCandidate | string)[],
+    context?: ClassificationContext,
   ): Promise<MultiPageGroupResult[]> {
     this.logger.log(`Classifying multi-page document (${pages.length} pages) using Bedrock`);
 
-    if (!pages || pages.length === 0 || !requirementNames || requirementNames.length === 0) {
+    if (!pages || pages.length === 0 || !candidates || candidates.length === 0) {
       return [];
     }
 
+    const normalized = this.normalizeCandidates(candidates);
+    const candidateList = this.formatCandidateList(normalized);
+    const contextSection = this.formatContextSection(context);
+
     const pagesFormatted = pages.map((p) => `--- PAGE ${p.pageNumber} ---\n${p.text}`).join('\n\n');
 
-    const prompt = `You are an expert AI document classifier and boundary segmenter for multi-page legal documents (such as Deed of Absolute Sale, Transfer Certificate of Title, Tax Declarations, Receipts, Identification Cards, etc.).
-A single composite PDF may contain one or more distinct requirement documents.
-Multi-page documents often span multiple consecutive pages (e.g. Page 1 has terms and property details, Page 2 has witness signatures and notarial acknowledgment; or a receipt or tax clearance spanning pages). Continuation pages (such as signature pages, acknowledgments, notarizations, technical descriptions, or subsequent terms) belong to the SAME logical document as their preceding page and MUST be grouped together.
+    const prompt = `You are an expert AI document classifier and boundary segmenter for multi-page Philippine legal and real estate documents.
+A single composite PDF contains multiple distinct requirement documents (such as Condominium Certificate of Title / Transfer Certificate of Title, Deed of Absolute Sale, Tax Declaration, Buyer Government IDs, Seller Government IDs, Tax Clearance, Receipts, etc.).
 
-Allowed Categories:
-${requirementNames.join(', ')}
+Allowed Document Categories:
+${candidateList}
+${contextSection}
+Multi-Page & Legal Continuation Rules:
+1. Multi-page documents (such as Deed of Absolute Sale, Title documents, Tax Declarations) often span multiple consecutive pages.
+2. Continuation pages (containing witness signatures, Notary Public acknowledgments/jurat ["BEFORE ME, a Notary Public...", "Doc No., Page No."], technical boundaries, terms and conditions) MUST be grouped together with their preceding parent document into the SAME group.
+3. Keep the same document together. For example: Page 1 and Page 2 of a Deed of Absolute Sale MUST be in 1 group with pages: [1, 2].
+4. Distinct documents must be separated into separate groups (e.g. Title is 1 group, Deed of Sale is 1 group, Tax Declaration is 1 group, Buyer ID is 1 group, Seller ID is 1 group).
+5. Assign every page to one of the Allowed Document Categories. Only use "Unclassified" if a page is completely blank or wholly unrelated to real estate transactions.
 
 Document Pages:
 ${pagesFormatted}
@@ -117,7 +151,7 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
 {
   "groups": [
     {
-      "requirementName": "Name of the requirement from Allowed Categories",
+      "requirementName": "Exact name of the requirement from Allowed Document Categories",
       "pages": [1, 2],
       "confidence": 0.95
     }
@@ -129,7 +163,10 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
       if (responseJson?.groups && Array.isArray(responseJson.groups)) {
         return responseJson.groups
           .map((g: any) => ({
-            requirementName: String(g.requirementName || 'Unclassified').trim(),
+            requirementName: this.matchCandidateName(
+              String(g.requirementName || 'Unclassified'),
+              normalized,
+            ),
             pages: Array.isArray(g.pages)
               ? g.pages.map(Number).filter((n: number) => !Number.isNaN(n))
               : [],
@@ -142,6 +179,89 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
       this.logger.error('Error classifying multi-page document with Bedrock', error);
       throw error;
     }
+  }
+
+  private normalizeCandidates(
+    candidates: (RequirementCandidate | string)[],
+  ): { name: string; code?: string; guideline?: string }[] {
+    return candidates.map((c) => {
+      if (typeof c === 'string') {
+        return { name: c.trim() };
+      }
+      return {
+        name: c.name.trim(),
+        code: c.code?.trim(),
+        guideline: c.prompt?.trim() || c.description?.trim(),
+      };
+    });
+  }
+
+  private formatCandidateList(
+    candidates: { name: string; code?: string; guideline?: string }[],
+  ): string {
+    return candidates
+      .map((c, index) => {
+        let desc = `${index + 1}. Category: "${c.name}"`;
+        if (c.code) {
+          desc += ` (Code: ${c.code})`;
+        }
+        if (c.guideline) {
+          desc += `\n   Identification Guidelines & Cues: ${c.guideline}`;
+        }
+        return desc;
+      })
+      .join('\n');
+  }
+
+  private formatContextSection(context?: ClassificationContext): string {
+    if (!context?.buyerName && !context?.sellerName && !context?.applicantName) {
+      return '';
+    }
+
+    const lines: string[] = ['\n--- TRANSACTION PARTIES CONTEXT & DISAMBIGUATION ---'];
+    if (context.buyerName || context.applicantName) {
+      lines.push(`- Buyer / Applicant: ${context.buyerName || context.applicantName}`);
+    }
+    if (context.sellerName) {
+      lines.push(`- Seller / Vendor: ${context.sellerName}`);
+    }
+    if (context.transactionNumber) {
+      lines.push(`- Transaction Reference: ${context.transactionNumber}`);
+    }
+
+    lines.push(`
+CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
+- When encountering Philippine Government Identification cards (e.g. Passport, Driver License, UMID, PhilSys, SSS, PRC, Postal ID) or pages containing specimen signatures:
+  1. Carefully inspect the person's name on the ID/signatures.
+  2. If the ID or signature belongs to the Buyer / Applicant, classify it under the Buyer ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Buyer").
+  3. If the ID or signature belongs to the Seller / Vendor, classify it under the Seller ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Seller").
+  4. DO NOT mark a Buyer or Seller government ID as "Unclassified", "OTHER_FILES", or "UNCATEGORIZED" if corresponding Buyer/Seller ID requirements exist in the Allowed Document Categories.`);
+
+    return lines.join('\n') + '\n';
+  }
+
+  private matchCandidateName(
+    returnedName: string,
+    candidates: { name: string; code?: string; guideline?: string }[],
+  ): string {
+    const clean = returnedName.trim();
+    const lower = clean.toLowerCase();
+
+    // 1. Exact match
+    const exact = candidates.find((c) => c.name.toLowerCase() === lower);
+    if (exact) return exact.name;
+
+    // 2. Code match (e.g. if Bedrock returned the code or "Code: Name")
+    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
+    if (byCode) return byCode.name;
+
+    // 3. Substring match
+    const bySubstring = candidates.find(
+      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
+    );
+    if (bySubstring) return bySubstring.name;
+
+    return clean;
   }
 
   /**

@@ -4,11 +4,15 @@ import { IsNull, Repository } from 'typeorm';
 import { BedrockService } from '../../../shared/infrastructure/aws/bedrock.service.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
+import ServiceChecklistEntity from '../../../shared/infrastructure/database/entities/service-checklist.entity.js';
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
+import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
 import {
+  ClassificationContext,
   ClassificationResult,
   IClassificationService,
   MultiPageClassificationGroup,
+  RequirementCandidate,
 } from './classification.service.abstract.js';
 
 export const CONTINUATION_PATTERNS = [
@@ -32,69 +36,209 @@ export class ClassificationService extends IClassificationService {
     private readonly requirementMappingRepo: Repository<RequirementMappingEntity>,
     @InjectRepository(RequirementEntity)
     private readonly requirementRepo: Repository<RequirementEntity>,
+    @InjectRepository(ServiceChecklistEntity)
+    private readonly serviceChecklistRepo: Repository<ServiceChecklistEntity>,
   ) {
     super();
   }
 
   /**
    * Helper to load requirement candidates and name-to-id mapping for a service.
+   * Priority:
+   * 1. ServiceChecklistEntity for serviceId (the canonical document requirements list)
+   * 2. RequirementMappingEntity for serviceId (cross-requirement mappings)
+   * 3. Fallback: all active DOCUMENT requirements in the database
    */
   private async getRequirementContext(serviceId: string): Promise<{
+    candidates: RequirementCandidate[];
     requirementNames: string[];
     nameToIdMap: Map<string, string>;
   }> {
     if (!isValidGuid(serviceId)) {
       return {
+        candidates: [],
         requirementNames: [],
         nameToIdMap: new Map(),
       };
     }
 
-    const mappings = await this.requirementMappingRepo.find({
-      where: { serviceId, deletedDate: IsNull() },
-    });
-
-    const requirementNameSet = new Set<string>();
     const nameToIdMap = new Map<string, string>();
+    const candidateMap = new Map<string, RequirementCandidate>();
 
-    for (const mapping of mappings || []) {
-      const reqId = sanitizeGuid(mapping.sourceRequirementId);
-      if (reqId) {
-        const requirement = await this.requirementRepo.findOne({ where: { id: reqId } });
-        const reqName = requirement?.name;
-        if (reqName) {
-          requirementNameSet.add(reqName);
-          nameToIdMap.set(reqName, reqId);
-          nameToIdMap.set(reqName.toLowerCase().trim(), reqId);
+    // 1. Fetch requirements configured in Service Checklist
+    try {
+      const checklists = await this.serviceChecklistRepo.find({
+        where: { serviceId, isActive: true, deletedDate: IsNull() },
+        relations: ['requirement'],
+      });
+
+      for (const item of checklists || []) {
+        const req = item.requirement;
+        if (req && (!req.type || req.type === 'DOCUMENT') && req.isActive) {
+          const reqId = sanitizeGuid(req.id);
+          if (reqId && !candidateMap.has(reqId)) {
+            const prompt =
+              req.classificationPrompt ||
+              getDefaultPromptForRequirement(req.requirementCode, req.name);
+
+            const candidate: RequirementCandidate = {
+              id: reqId,
+              name: req.name,
+              code: req.requirementCode,
+              prompt,
+              description: req.description || undefined,
+            };
+
+            candidateMap.set(reqId, candidate);
+            nameToIdMap.set(req.name, reqId);
+            nameToIdMap.set(req.name.toLowerCase().trim(), reqId);
+            if (req.requirementCode) {
+              nameToIdMap.set(req.requirementCode, reqId);
+              nameToIdMap.set(req.requirementCode.toLowerCase().trim(), reqId);
+            }
+          }
         }
+      }
+    } catch (err: any) {
+      this.logger.warn(`Error querying service checklists for service ${serviceId}: ${err.message}`);
+    }
+
+    // 2. Fetch requirements configured in Requirement Mappings
+    try {
+      const mappings = await this.requirementMappingRepo.find({
+        where: { serviceId, deletedDate: IsNull() },
+      });
+
+      for (const mapping of mappings || []) {
+        const reqId = sanitizeGuid(mapping.sourceRequirementId);
+        if (reqId && !candidateMap.has(reqId)) {
+          const requirement = await this.requirementRepo.findOne({
+            where: { id: reqId, deletedDate: IsNull() },
+          });
+          if (
+            requirement &&
+            (!requirement.type || requirement.type === 'DOCUMENT') &&
+            requirement.isActive
+          ) {
+            const prompt =
+              requirement.classificationPrompt ||
+              getDefaultPromptForRequirement(requirement.requirementCode, requirement.name);
+
+            const candidate: RequirementCandidate = {
+              id: reqId,
+              name: requirement.name,
+              code: requirement.requirementCode,
+              prompt,
+              description: requirement.description || undefined,
+            };
+
+            candidateMap.set(reqId, candidate);
+            nameToIdMap.set(requirement.name, reqId);
+            nameToIdMap.set(requirement.name.toLowerCase().trim(), reqId);
+            if (requirement.requirementCode) {
+              nameToIdMap.set(requirement.requirementCode, reqId);
+              nameToIdMap.set(requirement.requirementCode.toLowerCase().trim(), reqId);
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(
+        `Error querying requirement mappings for service ${serviceId}: ${err.message}`,
+      );
+    }
+
+    // 3. Fallback: If no document requirements found for serviceId, load all active DOCUMENT requirements
+    if (candidateMap.size === 0) {
+      try {
+        const allDocRequirements = await this.requirementRepo.find({
+          where: { type: 'DOCUMENT', isActive: true, deletedDate: IsNull() },
+        });
+
+        for (const req of allDocRequirements || []) {
+          const reqId = sanitizeGuid(req.id);
+          if (reqId && !candidateMap.has(reqId)) {
+            const prompt =
+              req.classificationPrompt ||
+              getDefaultPromptForRequirement(req.requirementCode, req.name);
+
+            const candidate: RequirementCandidate = {
+              id: reqId,
+              name: req.name,
+              code: req.requirementCode,
+              prompt,
+              description: req.description || undefined,
+            };
+
+            candidateMap.set(reqId, candidate);
+            nameToIdMap.set(req.name, reqId);
+            nameToIdMap.set(req.name.toLowerCase().trim(), reqId);
+            if (req.requirementCode) {
+              nameToIdMap.set(req.requirementCode, reqId);
+              nameToIdMap.set(req.requirementCode.toLowerCase().trim(), reqId);
+            }
+          }
+        }
+      } catch (err: any) {
+        this.logger.warn(`Error querying fallback document requirements: ${err.message}`);
       }
     }
 
+    const candidates = Array.from(candidateMap.values());
     return {
-      requirementNames: Array.from(requirementNameSet),
+      candidates,
+      requirementNames: candidates.map((c) => c.name),
       nameToIdMap,
     };
   }
 
   /**
+   * Resolves a requirement name or code returned by Bedrock back to its requirement UUID.
+   */
+  private resolveRequirementId(
+    returnedName: string,
+    nameToIdMap: Map<string, string>,
+    candidates: RequirementCandidate[],
+  ): string | null {
+    if (!returnedName) return null;
+    const clean = returnedName.trim();
+    const lower = clean.toLowerCase();
+
+    if (nameToIdMap.has(clean)) return sanitizeGuid(nameToIdMap.get(clean));
+    if (nameToIdMap.has(lower)) return sanitizeGuid(nameToIdMap.get(lower));
+
+    // Code match
+    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
+    if (byCode) return sanitizeGuid(byCode.id);
+
+    // Substring match
+    const bySubstring = candidates.find(
+      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
+    );
+    if (bySubstring) return sanitizeGuid(bySubstring.id);
+
+    return null;
+  }
+
+  /**
    * Classifies a single document based on OCR text.
    */
-  async classifyDocument(ocrText: string, serviceId: string): Promise<ClassificationResult | null> {
+  async classifyDocument(
+    ocrText: string,
+    serviceId: string,
+    context?: ClassificationContext,
+  ): Promise<ClassificationResult | null> {
     try {
-      const { requirementNames, nameToIdMap } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap } = await this.getRequirementContext(serviceId);
 
-      if (requirementNames.length === 0) {
+      if (candidates.length === 0) {
         return null;
       }
 
-      const result = await this.bedrockService.classifyDocument(ocrText, requirementNames);
+      const result = await this.bedrockService.classifyDocument(ocrText, candidates, context);
 
       if (result?.requirementName) {
-        const rawReqId =
-          nameToIdMap.get(result.requirementName) ||
-          nameToIdMap.get(result.requirementName.toLowerCase().trim()) ||
-          null;
-        const reqId = sanitizeGuid(rawReqId);
+        const reqId = this.resolveRequirementId(result.requirementName, nameToIdMap, candidates);
         return {
           requirementId: reqId,
           requirementName: result.requirementName,
@@ -159,42 +303,36 @@ export class ClassificationService extends IClassificationService {
    * and requirement-level page merging so multi-page documents (e.g. 2-page Deed of Sale)
    * stay together in one single document file instead of being fragmented.
    */
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 26 to the 15 allowed. [+17 locations]sonarqube(typescript:S3776)
   async classifyMultiPageDocument(
     pageTexts: { pageNumber: number; text: string }[],
     serviceId: string,
+    context?: ClassificationContext,
   ): Promise<MultiPageClassificationGroup[]> {
     try {
       if (!pageTexts || pageTexts.length === 0) {
         return [];
       }
 
-      const { requirementNames, nameToIdMap } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap } = await this.getRequirementContext(serviceId);
 
       let initialGroups: MultiPageClassificationGroup[] = [];
 
       // 1. First attempt: Holistic multi-page boundary classification via Bedrock
-      if (requirementNames.length > 0) {
+      if (candidates.length > 0) {
         try {
           const multiPageResults = await this.bedrockService.classifyMultiPageDocument(
             pageTexts,
-            requirementNames,
+            candidates,
+            context,
           );
 
           if (multiPageResults && multiPageResults.length > 0) {
-            initialGroups = multiPageResults.map((res) => {
-              const rawReqId =
-                nameToIdMap.get(res.requirementName) ||
-                nameToIdMap.get(res.requirementName.toLowerCase().trim()) ||
-                null;
-              const reqId = sanitizeGuid(rawReqId);
-              return {
-                requirementId: reqId,
-                requirementName: res.requirementName,
-                pages: res.pages,
-                confidence: res.confidence,
-              };
-            });
+            initialGroups = multiPageResults.map((res) => ({
+              requirementId: this.resolveRequirementId(res.requirementName, nameToIdMap, candidates),
+              requirementName: res.requirementName,
+              pages: res.pages,
+              confidence: res.confidence,
+            }));
           }
         } catch (bedrockErr: any) {
           this.logger.warn(
@@ -205,73 +343,11 @@ export class ClassificationService extends IClassificationService {
 
       // 2. Fallback attempt if Bedrock multi-page returned empty: Classify page-by-page
       if (initialGroups.length === 0) {
-        this.logger.log('Running page-by-page classification fallback');
-        const classifiedPages: {
-          pageNumber: number;
-          text: string;
-          classification: ClassificationResult | null;
-        }[] = [];
-
-        for (const page of pageTexts) {
-          const classification = await this.classifyDocument(page.text, serviceId);
-          classifiedPages.push({
-            pageNumber: page.pageNumber,
-            text: page.text,
-            classification,
-          });
-        }
-
-        // Build groups from sequential pages
-        for (const element of classifiedPages) {
-          const cp = element;
-          const lastGroup = initialGroups.at(-1);
-          const currentReqName = cp.classification?.requirementName || 'Unclassified';
-          const currentReqId = cp.classification?.requirementId || null;
-          const currentConfidence = cp.classification?.confidence || 0;
-
-          // Check if current page is a continuation of the previous page
-          const isContinuation = this.isContinuationPage(cp.text);
-
-          if (
-            lastGroup &&
-            (lastGroup.requirementName === currentReqName ||
-              (currentReqName === 'Unclassified' && isContinuation))
-          ) {
-            lastGroup.pages.push(cp.pageNumber);
-            lastGroup.confidence =
-              (lastGroup.confidence * (lastGroup.pages.length - 1) + currentConfidence) /
-              lastGroup.pages.length;
-          } else {
-            initialGroups.push({
-              requirementId: currentReqId,
-              requirementName: currentReqName,
-              pages: [cp.pageNumber],
-              confidence: currentConfidence,
-            });
-          }
-        }
+        initialGroups = await this.classifyPagesSequentially(pageTexts, serviceId, context);
       }
 
       // 3. Post-process: Check for any orphaned continuation pages and attach to preceding group
-      const pageTextMap = new Map(pageTexts.map((p) => [p.pageNumber, p.text]));
-      for (let i = 1; i < initialGroups.length; i++) {
-        const currentGroup = initialGroups[i];
-        const prevGroup = initialGroups[i - 1];
-
-        // If current group is Unclassified and its pages exhibit continuation patterns, merge into prevGroup
-        if (currentGroup.requirementName === 'Unclassified' || !currentGroup.requirementId) {
-          const allContinuation = currentGroup.pages.every((pNum) =>
-            this.isContinuationPage(pageTextMap.get(pNum) || ''),
-          );
-          if (allContinuation && prevGroup.requirementId) {
-            this.logger.log(
-              `Merging unclassified continuation pages [${currentGroup.pages.join(', ')}] into preceding requirement '${prevGroup.requirementName}'`,
-            );
-            prevGroup.pages.push(...currentGroup.pages);
-            currentGroup.pages = []; // marked for removal
-          }
-        }
-      }
+      this.attachContinuationPages(initialGroups, pageTexts);
 
       // Filter out any emptied groups
       const activeGroups = initialGroups.filter((g) => g.pages.length > 0);
@@ -290,6 +366,82 @@ export class ClassificationService extends IClassificationService {
     } catch (error: any) {
       this.logger.error(`Error classifying multi-page document: ${error.message}`, error.stack);
       throw error;
+    }
+  }
+
+  private async classifyPagesSequentially(
+    pageTexts: { pageNumber: number; text: string }[],
+    serviceId: string,
+    context?: ClassificationContext,
+  ): Promise<MultiPageClassificationGroup[]> {
+    this.logger.log('Running page-by-page classification fallback');
+    const classifiedPages: {
+      pageNumber: number;
+      text: string;
+      classification: ClassificationResult | null;
+    }[] = [];
+
+    for (const page of pageTexts) {
+      const classification = await this.classifyDocument(page.text, serviceId, context);
+      classifiedPages.push({
+        pageNumber: page.pageNumber,
+        text: page.text,
+        classification,
+      });
+    }
+
+    const groups: MultiPageClassificationGroup[] = [];
+
+    for (const cp of classifiedPages) {
+      const lastGroup = groups.at(-1);
+      const currentReqName = cp.classification?.requirementName || 'Unclassified';
+      const currentReqId = cp.classification?.requirementId || null;
+      const currentConfidence = cp.classification?.confidence || 0;
+      const isContinuation = this.isContinuationPage(cp.text);
+
+      if (
+        lastGroup &&
+        (lastGroup.requirementName === currentReqName ||
+          (currentReqName === 'Unclassified' && isContinuation))
+      ) {
+        lastGroup.pages.push(cp.pageNumber);
+        lastGroup.confidence =
+          (lastGroup.confidence * (lastGroup.pages.length - 1) + currentConfidence) /
+          lastGroup.pages.length;
+      } else {
+        groups.push({
+          requirementId: currentReqId,
+          requirementName: currentReqName,
+          pages: [cp.pageNumber],
+          confidence: currentConfidence,
+        });
+      }
+    }
+
+    return groups;
+  }
+
+  private attachContinuationPages(
+    groups: MultiPageClassificationGroup[],
+    pageTexts: { pageNumber: number; text: string }[],
+  ): void {
+    const pageTextMap = new Map(pageTexts.map((p) => [p.pageNumber, p.text]));
+    for (let i = 1; i < groups.length; i++) {
+      const currentGroup = groups[i];
+      const prevGroup = groups[i - 1];
+
+      if (currentGroup.requirementName === 'Unclassified' || !currentGroup.requirementId) {
+        const allContinuation = currentGroup.pages.every((pNum) =>
+          this.isContinuationPage(pageTextMap.get(pNum) || ''),
+        );
+        if (allContinuation && prevGroup.requirementId) {
+          this.logger.log(
+            `Merging unclassified continuation pages [${currentGroup.pages.join(', ')}] into preceding requirement '${prevGroup.requirementName}'`,
+          );
+          prevGroup.pages.push(...currentGroup.pages);
+          currentGroup.pages = [];
+        }
+      }
     }
   }
 }

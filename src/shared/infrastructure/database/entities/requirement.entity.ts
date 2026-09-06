@@ -84,6 +84,14 @@ export default class RequirementEntity extends BaseEntity {
   })
   placeholder!: string | null;
 
+  @Column({
+    name: 'ClassificationPrompt',
+    type: 'text',
+    nullable: true,
+    comment: 'AI prompt / guidelines used for document classification & segregation',
+  })
+  classificationPrompt?: string | null;
+
   @OneToMany(() => ServiceChecklistEntity, (serviceChecklist) => serviceChecklist.requirement, {
     eager: false,
   })

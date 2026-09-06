@@ -125,6 +125,15 @@ describe('BatchUploadProcessor', () => {
 
       expect(result.success).toBe(true);
       expect(result.splitCount).toBe(2);
+      expect(mockClassificationService.classifyMultiPageDocument).toHaveBeenCalledWith(
+        expect.any(Array),
+        'srv-1',
+        {
+          buyerName: 'Juan Dela Cruz',
+          applicantName: 'Juan Dela Cruz',
+          transactionNumber: 'TXN-100',
+        },
+      );
       expect(mockPdfSplitterService.splitByPages).toHaveBeenCalled();
       expect(mockS3Service.uploadFile).toHaveBeenCalledTimes(2);
       expect(mockDocRepo.save).toHaveBeenCalledTimes(2);

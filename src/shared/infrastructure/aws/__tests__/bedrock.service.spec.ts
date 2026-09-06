@@ -161,6 +161,77 @@ describe('BedrockService', () => {
       const result = await service.classifyMultiPageDocument([], ['Deed of Absolute Sale']);
       expect(result).toEqual([]);
     });
+
+    it('should accept RequirementCandidate objects with guidelines and ClassificationContext', async () => {
+      const claudeResponse = {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              groups: [
+                {
+                  requirementName: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+                  pages: [1],
+                  confidence: 0.98,
+                },
+                {
+                  requirementName: '2 Valid Government Issued-ID with 3 original specimen signatures of Seller',
+                  pages: [2],
+                  confidence: 0.97,
+                },
+              ],
+            }),
+          },
+        ],
+      };
+
+      const responseUint8 = new TextEncoder().encode(JSON.stringify(claudeResponse));
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: responseUint8,
+      });
+
+      const pages = [
+        { pageNumber: 1, text: 'PASSPORT: Juan Dela Cruz specimen signatures' },
+        { pageNumber: 2, text: 'DRIVERS LICENSE: Maria Santos specimen signatures' },
+      ];
+
+      const candidates = [
+        {
+          name: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+          code: 'TTR-REQ-013',
+          prompt: 'Government ID of Buyer Juan Dela Cruz',
+        },
+        {
+          name: '2 Valid Government Issued-ID with 3 original specimen signatures of Seller',
+          code: 'TTR-REQ-014',
+          prompt: 'Government ID of Seller Maria Santos',
+        },
+      ];
+
+      const context = {
+        buyerName: 'Juan Dela Cruz',
+        sellerName: 'Maria Santos',
+        transactionNumber: 'TXN-2026-001',
+      };
+
+      const result = await service.classifyMultiPageDocument(pages, candidates, context);
+
+      expect(result).toHaveLength(2);
+      expect(result[0].requirementName).toBe(
+        '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+      );
+      expect(result[1].requirementName).toBe(
+        '2 Valid Government Issued-ID with 3 original specimen signatures of Seller',
+      );
+
+      // Verify prompt sent to Bedrock contained guidelines and context
+      expect(mockBedrockClientSend).toHaveBeenCalled();
+      const commandArgs = (InvokeModelCommand as unknown as jest.Mock).mock.calls.at(-1)?.[0];
+      expect(commandArgs).toBeDefined();
+      const parsedBody = JSON.parse(commandArgs.body);
+      expect(parsedBody.messages[0].content[0].text).toContain('Buyer / Applicant: Juan Dela Cruz');
+      expect(parsedBody.messages[0].content[0].text).toContain('Seller / Vendor: Maria Santos');
+    });
   });
 
   describe('extractFields', () => {

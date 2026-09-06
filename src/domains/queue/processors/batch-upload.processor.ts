@@ -66,10 +66,28 @@ export class BatchUploadProcessor extends WorkerHost {
         text,
       }));
 
-      // 3. Classify pages into requirement groups
+      // 3. Fetch transaction for classification context & filename formatting
+      const transaction = await this.transactionRepo.findOne({
+        where: { id: transactionId, deletedDate: IsNull() },
+        relations: ['user'],
+      });
+
+      const buyerFullName = transaction?.user
+        ? `${transaction.user.firstName || ''} ${transaction.user.lastName || ''}`.trim()
+        : '';
+      const applicantName = transaction?.user
+        ? `${transaction.user.firstName || ''}_${transaction.user.lastName || ''}`.trim().toLowerCase()
+        : 'applicant';
+
+      // 4. Classify pages into requirement groups with transaction context
       const groups = await this.classificationService.classifyMultiPageDocument(
         pageTexts,
         serviceId || '',
+        {
+          buyerName: buyerFullName || undefined,
+          applicantName: buyerFullName || undefined,
+          transactionNumber: transaction?.transactionNumber || undefined,
+        },
       );
 
       // Convert 1-based page numbers to 0-based for pdf-lib
@@ -79,18 +97,8 @@ export class BatchUploadProcessor extends WorkerHost {
         requirementId: g.requirementId,
       }));
 
-      // 4. Split PDF into segments
+      // 5. Split PDF into segments
       const splitPdfs = await this.pdfSplitterService.splitByPages(fileBuffer, splitGroups);
-
-      // 5. Fetch transaction for filename formatting context
-      const transaction = await this.transactionRepo.findOne({
-        where: { id: transactionId, deletedDate: IsNull() },
-        relations: ['user'],
-      });
-
-      const applicantName = transaction?.user
-        ? `${transaction.user.firstName || ''}_${transaction.user.lastName || ''}`.trim().toLowerCase()
-        : 'applicant';
 
       // 6. Upload segments and create child Document entities
       const createdDocuments: DocumentEntity[] = [];

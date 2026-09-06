@@ -15,17 +15,33 @@ export interface FieldExtractionResult {
   confidence: number;
 }
 
+export interface RequirementCandidate {
+  name: string;
+  code?: string;
+  prompt?: string;
+  description?: string;
+}
+
+export interface ClassificationContext {
+  buyerName?: string;
+  sellerName?: string;
+  applicantName?: string;
+  transactionNumber?: string;
+}
+
 export abstract class IBedrockService {
-  /** Classify document text into one of the provided requirement names. */
+  /** Classify document text into one of the provided requirement names or candidate objects. */
   abstract classifyDocument(
     ocrText: string,
-    requirementNames: string[],
+    candidates: (RequirementCandidate | string)[],
+    context?: ClassificationContext,
   ): Promise<ClassificationResult | null>;
 
   /** Classify and segment multi-page document into grouped requirement pages. */
   abstract classifyMultiPageDocument(
     pages: { pageNumber: number; text: string }[],
-    requirementNames: string[],
+    candidates: (RequirementCandidate | string)[],
+    context?: ClassificationContext,
   ): Promise<MultiPageGroupResult[]>;
 
   /** Extract specific fields from the document text. */
