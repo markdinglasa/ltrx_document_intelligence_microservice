@@ -10,6 +10,11 @@ import {
   MultiPageGroupResult,
   RequirementCandidate,
 } from './bedrock.service.abstract.js';
+import {
+  computeTokenOverlapRatio,
+  matchesDocumentAlias,
+  tokenizeText,
+} from '../../../domains/classification/constants/document-aliases.js';
 
 export type {
   ClassificationContext,
@@ -255,11 +260,44 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
     if (byCode) return byCode.name;
 
-    // 3. Substring match
+    // 3. Slash-separated component match (e.g., "Transfer Certificate of Title" matches "CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title")
+    for (const c of candidates) {
+      if (c.name.includes('/')) {
+        const parts = c.name.split('/').map((p) => p.trim().toLowerCase());
+        if (parts.some((p) => p === lower || lower.includes(p) || p.includes(lower))) {
+          return c.name;
+        }
+      }
+    }
+
+    // 4. Substring match
     const bySubstring = candidates.find(
       (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
     );
     if (bySubstring) return bySubstring.name;
+
+    // 5. Philippine Document Alias / Acronym match (e.g., "CTC", "DOAS", "SPA", "TCT", "CCT")
+    for (const c of candidates) {
+      if (matchesDocumentAlias(clean, c.name)) {
+        return c.name;
+      }
+    }
+
+    // 6. Word Token Overlap Scoring (handles word reordering e.g., "Notarized Deed of Absolute Sale")
+    const returnedTokens = tokenizeText(clean);
+    if (returnedTokens.size > 0) {
+      let bestCandidate: { name: string; score: number } | null = null;
+      for (const c of candidates) {
+        const candidateTokens = tokenizeText(c.name);
+        const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
+        if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
+          bestCandidate = { name: c.name, score };
+        }
+      }
+      if (bestCandidate) {
+        return bestCandidate.name;
+      }
+    }
 
     return clean;
   }

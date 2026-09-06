@@ -24,6 +24,7 @@ import TransactionServiceEntity from '../../../shared/infrastructure/database/en
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
+import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
@@ -39,6 +40,7 @@ export class OcrProcessor extends WorkerHost {
     private readonly classificationService: ClassificationService,
     private readonly extractionService: ExtractionService,
     private readonly auditTrailService: AuditTrailService,
+    private readonly classificationAuditService: ClassificationAuditService,
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
     @InjectRepository(RequirementEntity)
@@ -193,6 +195,13 @@ export class OcrProcessor extends WorkerHost {
       }
 
       // 4. Document Classification (if not already classified)
+      let classificationAuditInfo: {
+        confidence?: number;
+        confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
+        resolutionMethod?: string;
+        requiresManualReview?: boolean;
+      } | null = null;
+
       if (!activeRequirementId && resolvedServiceId && isValidGuid(resolvedServiceId)) {
         const classification = await this.classificationService.classifyDocument(
           ocrResult.text,
@@ -201,8 +210,33 @@ export class OcrProcessor extends WorkerHost {
         if (classification?.requirementId && isValidGuid(classification.requirementId)) {
           activeRequirementId = sanitizeGuid(classification.requirementId);
           requirementName = classification.requirementName;
+          classificationAuditInfo = {
+            confidence: classification.confidence,
+            confidenceTier: classification.confidenceTier,
+            resolutionMethod: classification.resolutionMethod,
+            requiresManualReview: classification.requiresManualReview,
+          };
+
+          // Update BOTH requirementId AND category to 'REQUIREMENT', plus confidence telemetry
           await this.documentRepo.update(documentId, {
             requirementId: activeRequirementId,
+            category: 'REQUIREMENT',
+            classificationConfidence: classification.confidence,
+            classificationTier: classification.confidenceTier,
+          });
+
+          await this.classificationAuditService.logClassification({
+            documentId,
+            transactionId,
+            serviceId: resolvedServiceId,
+            requirementId: activeRequirementId,
+            requirementName,
+            confidence: classification.confidence,
+            confidenceTier: classification.confidenceTier,
+            resolutionMethod: classification.resolutionMethod,
+            aiRawResponse: JSON.stringify(classification),
+            wasRerouted: false,
+            requiresManualReview: classification.requiresManualReview,
           });
         }
       }
@@ -239,6 +273,20 @@ export class OcrProcessor extends WorkerHost {
             ocrProcessFailedReason: failureReason,
             notes: failureReason,
             ocrProcessedDate: new Date(),
+          });
+
+          await this.classificationAuditService.logClassification({
+            documentId,
+            transactionId,
+            serviceId: resolvedServiceId,
+            requirementId: activeRequirementId,
+            requirementName,
+            confidence: classificationAuditInfo?.confidence,
+            confidenceTier: classificationAuditInfo?.confidenceTier,
+            resolutionMethod: classificationAuditInfo?.resolutionMethod,
+            wasRerouted: true,
+            rerouteReason: failureReason,
+            requiresManualReview: true,
           });
 
           await this.ocrHistoryRepo.save(

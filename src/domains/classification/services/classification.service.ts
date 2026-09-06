@@ -8,7 +8,14 @@ import ServiceChecklistEntity from '../../../shared/infrastructure/database/enti
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
 import {
+  computeTokenOverlapRatio,
+  getConfidenceTier,
+  matchesDocumentAlias,
+  tokenizeText,
+} from '../constants/document-aliases.js';
+import {
   ClassificationContext,
+  ClassificationResolutionMethod,
   ClassificationResult,
   IClassificationService,
   MultiPageClassificationGroup,
@@ -193,31 +200,87 @@ export class ClassificationService extends IClassificationService {
   }
 
   /**
+   * Resolves a requirement name or code returned by Bedrock back to its requirement UUID
+   * along with the resolution method used.
+   */
+  resolveRequirement(
+    returnedName: string,
+    nameToIdMap: Map<string, string>,
+    candidates: RequirementCandidate[],
+  ): { id: string | null; method: ClassificationResolutionMethod } {
+    if (!returnedName) {
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    }
+    const clean = returnedName.trim();
+    const lower = clean.toLowerCase();
+
+    // 1. Exact match
+    if (nameToIdMap.has(clean)) {
+      return { id: sanitizeGuid(nameToIdMap.get(clean)), method: ClassificationResolutionMethod.EXACT_MATCH };
+    }
+    if (nameToIdMap.has(lower)) {
+      return { id: sanitizeGuid(nameToIdMap.get(lower)), method: ClassificationResolutionMethod.EXACT_MATCH };
+    }
+
+    // 2. Code match
+    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
+    if (byCode) {
+      return { id: sanitizeGuid(byCode.id), method: ClassificationResolutionMethod.CODE_MATCH };
+    }
+
+    // 3. Slash-separated component match (e.g., "Transfer Certificate of Title" matches "CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title")
+    for (const c of candidates) {
+      if (c.name.includes('/')) {
+        const parts = c.name.split('/').map((p) => p.trim().toLowerCase());
+        if (parts.some((p) => p === lower || lower.includes(p) || p.includes(lower))) {
+          return { id: sanitizeGuid(c.id), method: ClassificationResolutionMethod.SLASH_COMPONENT };
+        }
+      }
+    }
+
+    // 4. Substring match
+    const bySubstring = candidates.find(
+      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
+    );
+    if (bySubstring) {
+      return { id: sanitizeGuid(bySubstring.id), method: ClassificationResolutionMethod.SUBSTRING_MATCH };
+    }
+
+    // 5. Philippine Document Alias / Acronym match (e.g. CTC, DOAS, SPA, TCT, CCT)
+    for (const c of candidates) {
+      if (matchesDocumentAlias(clean, c.name)) {
+        return { id: sanitizeGuid(c.id), method: ClassificationResolutionMethod.ALIAS_MATCH };
+      }
+    }
+
+    // 6. Word Token Overlap Scoring (handles word reordering e.g., "Notarized Deed of Absolute Sale")
+    const returnedTokens = tokenizeText(clean);
+    if (returnedTokens.size > 0) {
+      let bestCandidate: { candidate: RequirementCandidate; score: number } | null = null;
+      for (const c of candidates) {
+        const candidateTokens = tokenizeText(c.name);
+        const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
+        if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
+          bestCandidate = { candidate: c, score };
+        }
+      }
+      if (bestCandidate) {
+        return { id: sanitizeGuid(bestCandidate.candidate.id), method: ClassificationResolutionMethod.TOKEN_OVERLAP };
+      }
+    }
+
+    return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+  }
+
+  /**
    * Resolves a requirement name or code returned by Bedrock back to its requirement UUID.
    */
-  private resolveRequirementId(
+  resolveRequirementId(
     returnedName: string,
     nameToIdMap: Map<string, string>,
     candidates: RequirementCandidate[],
   ): string | null {
-    if (!returnedName) return null;
-    const clean = returnedName.trim();
-    const lower = clean.toLowerCase();
-
-    if (nameToIdMap.has(clean)) return sanitizeGuid(nameToIdMap.get(clean));
-    if (nameToIdMap.has(lower)) return sanitizeGuid(nameToIdMap.get(lower));
-
-    // Code match
-    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
-    if (byCode) return sanitizeGuid(byCode.id);
-
-    // Substring match
-    const bySubstring = candidates.find(
-      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
-    );
-    if (bySubstring) return sanitizeGuid(bySubstring.id);
-
-    return null;
+    return this.resolveRequirement(returnedName, nameToIdMap, candidates).id;
   }
 
   /**
@@ -238,11 +301,18 @@ export class ClassificationService extends IClassificationService {
       const result = await this.bedrockService.classifyDocument(ocrText, candidates, context);
 
       if (result?.requirementName) {
-        const reqId = this.resolveRequirementId(result.requirementName, nameToIdMap, candidates);
+        const resolution = this.resolveRequirement(result.requirementName, nameToIdMap, candidates);
+        const confidence = result.confidence || 0;
+        const confidenceTier = getConfidenceTier(confidence);
+        const requiresManualReview = confidenceTier === 'LOW';
+
         return {
-          requirementId: reqId,
+          requirementId: resolution.id,
           requirementName: result.requirementName,
-          confidence: result.confidence || 0,
+          confidence,
+          confidenceTier,
+          resolutionMethod: resolution.method,
+          requiresManualReview,
         };
       }
 
@@ -284,12 +354,25 @@ export class ClassificationService extends IClassificationService {
         );
         existing.pages = mergedPages;
         existing.confidence = Math.max(existing.confidence, group.confidence);
+        existing.confidenceTier = getConfidenceTier(existing.confidence);
+        if (group.resolutionMethod && !existing.resolutionMethod) {
+          existing.resolutionMethod = group.resolutionMethod;
+        }
+        existing.requiresManualReview =
+          existing.confidenceTier === 'LOW' ||
+          Boolean(existing.requiresManualReview) ||
+          Boolean(group.requiresManualReview);
       } else {
+        const confidence = group.confidence || 0;
+        const confidenceTier = group.confidenceTier || getConfidenceTier(confidence);
         consolidatedMap.set(key, {
           requirementId: group.requirementId,
           requirementName: group.requirementName,
           pages: [...group.pages].sort((a, b) => a - b),
-          confidence: group.confidence,
+          confidence,
+          confidenceTier,
+          resolutionMethod: group.resolutionMethod,
+          requiresManualReview: group.requiresManualReview ?? (confidenceTier === 'LOW'),
         });
       }
     }
@@ -327,12 +410,20 @@ export class ClassificationService extends IClassificationService {
           );
 
           if (multiPageResults && multiPageResults.length > 0) {
-            initialGroups = multiPageResults.map((res) => ({
-              requirementId: this.resolveRequirementId(res.requirementName, nameToIdMap, candidates),
-              requirementName: res.requirementName,
-              pages: res.pages,
-              confidence: res.confidence,
-            }));
+            initialGroups = multiPageResults.map((res) => {
+              const resolution = this.resolveRequirement(res.requirementName, nameToIdMap, candidates);
+              const confidence = typeof res.confidence === 'number' ? res.confidence : 0.85;
+              const confidenceTier = getConfidenceTier(confidence);
+              return {
+                requirementId: resolution.id,
+                requirementName: res.requirementName,
+                pages: res.pages,
+                confidence,
+                confidenceTier,
+                resolutionMethod: resolution.method,
+                requiresManualReview: confidenceTier === 'LOW',
+              };
+            });
           }
         } catch (bedrockErr: any) {
           this.logger.warn(
@@ -397,6 +488,10 @@ export class ClassificationService extends IClassificationService {
       const currentReqName = cp.classification?.requirementName || 'Unclassified';
       const currentReqId = cp.classification?.requirementId || null;
       const currentConfidence = cp.classification?.confidence || 0;
+      const confidenceTier = cp.classification?.confidenceTier || getConfidenceTier(currentConfidence);
+      const resolutionMethod = cp.classification?.resolutionMethod;
+      const requiresManualReview =
+        cp.classification?.requiresManualReview ?? (confidenceTier === 'LOW');
       const isContinuation = this.isContinuationPage(cp.text);
 
       if (
@@ -408,12 +503,20 @@ export class ClassificationService extends IClassificationService {
         lastGroup.confidence =
           (lastGroup.confidence * (lastGroup.pages.length - 1) + currentConfidence) /
           lastGroup.pages.length;
+        lastGroup.confidenceTier = getConfidenceTier(lastGroup.confidence);
+        lastGroup.requiresManualReview =
+          lastGroup.confidenceTier === 'LOW' ||
+          lastGroup.requiresManualReview ||
+          requiresManualReview;
       } else {
         groups.push({
           requirementId: currentReqId,
           requirementName: currentReqName,
           pages: [cp.pageNumber],
           confidence: currentConfidence,
+          confidenceTier,
+          resolutionMethod,
+          requiresManualReview,
         });
       }
     }

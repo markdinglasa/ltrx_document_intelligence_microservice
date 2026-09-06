@@ -3,7 +3,7 @@ import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Job, Queue } from 'bullmq';
-import { IsNull, Repository } from 'typeorm';
+import { IsNull, Not, Repository } from 'typeorm';
 import { OCR_BATCH_QUEUE, OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
 import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
@@ -13,6 +13,7 @@ import TransactionEntity from '../../../shared/infrastructure/database/entities/
 import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { PdfSplitterService } from '../../../shared/utils/pdf-splitter.service.js';
+import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 
@@ -25,6 +26,7 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly textractService: TextractService,
     private readonly classificationService: ClassificationService,
     private readonly pdfSplitterService: PdfSplitterService,
+    private readonly classificationAuditService: ClassificationAuditService,
     @InjectQueue(OCR_PROCESSING_QUEUE)
     private readonly ocrProcessingQueue: Queue<OcrJobData>,
     @InjectRepository(DocumentEntity)
@@ -116,6 +118,10 @@ export class BatchUploadProcessor extends WorkerHost {
         label: g.requirementName,
         pages: g.pages.map((p) => p - 1),
         requirementId: g.requirementId,
+        confidence: g.confidence,
+        confidenceTier: g.confidenceTier,
+        resolutionMethod: g.resolutionMethod,
+        requiresManualReview: g.requiresManualReview,
       }));
 
       // 5. Split PDF into segments
@@ -154,17 +160,21 @@ export class BatchUploadProcessor extends WorkerHost {
 
         await this.s3Service.uploadFile(splitKey, split.buffer, 'application/pdf');
 
-        let finalCategory = 'REQUIREMENT';
+        let finalCategory = groupInfo.requirementId ? 'REQUIREMENT' : 'OTHER_FILES';
         let finalRequirementId: string | null = groupInfo.requirementId || null;
         let notes: string | null = null;
+        let wasRerouted = false;
+        let rerouteReason: string | null = null;
 
         // Enforce maxFiles validation: if requirement already reached its limit, route to Other Files
+        // Exclude the parent composite document itself so it doesn't artificially count towards the limit!
         if (groupInfo.requirementId) {
           const maxFiles = requirement?.maxFiles ?? 1;
           const currentCount = await this.documentRepo.count({
             where: {
               transactionId,
               requirementId: groupInfo.requirementId,
+              id: job.data.documentId ? Not(job.data.documentId) : undefined,
               deletedDate: IsNull(),
             },
           });
@@ -175,7 +185,9 @@ export class BatchUploadProcessor extends WorkerHost {
             );
             finalCategory = 'OTHER_FILES';
             finalRequirementId = null;
-            notes = `Max files (${maxFiles}) limit reached for requirement '${requirement?.name || split.label}'. Placed in Other Files.`;
+            wasRerouted = true;
+            rerouteReason = `Max files (${maxFiles}) limit reached for requirement '${requirement?.name || split.label}'. Placed in Other Files.`;
+            notes = rerouteReason;
           }
         }
 
@@ -193,6 +205,8 @@ export class BatchUploadProcessor extends WorkerHost {
           ocrProcessed: false,
           ocrText: '',
           ocrConfidence: 0,
+          classificationConfidence: groupInfo.confidence,
+          classificationTier: groupInfo.confidenceTier,
           ocrProcessFailedReason: null,
           notes,
           ocrProcessedDate: new Date(),
@@ -200,6 +214,21 @@ export class BatchUploadProcessor extends WorkerHost {
 
         const savedDoc = await this.documentRepo.save(newDoc);
         createdDocuments.push(savedDoc);
+
+        // Record classification audit telemetry for this segment
+        await this.classificationAuditService.logClassification({
+          documentId: savedDoc.id,
+          transactionId,
+          serviceId: resolvedServiceId || undefined,
+          requirementId: groupInfo.requirementId || undefined,
+          requirementName: requirement?.name || split.label,
+          confidence: groupInfo.confidence,
+          confidenceTier: groupInfo.confidenceTier,
+          resolutionMethod: groupInfo.resolutionMethod,
+          wasRerouted,
+          rerouteReason,
+          requiresManualReview: groupInfo.requiresManualReview || wasRerouted,
+        });
 
         // 7. Enqueue each split document into OCR processing queue
         await this.ocrProcessingQueue.add(`ocr-job-${savedDoc.id}`, {

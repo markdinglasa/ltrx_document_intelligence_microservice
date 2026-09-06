@@ -9,6 +9,7 @@ import DocumentEntity from '../../../../shared/infrastructure/database/entities/
 import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionEntity from '../../../../shared/infrastructure/database/entities/transaction.entity.js';
 import TransactionServiceEntity from '../../../../shared/infrastructure/database/entities/transaction-service.entity.js';
+import { ClassificationAuditService } from '../../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { PdfSplitterService } from '../../../../shared/utils/pdf-splitter.service.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
@@ -19,6 +20,7 @@ describe('BatchUploadProcessor', () => {
   let mockTextractService: any;
   let mockClassificationService: any;
   let mockPdfSplitterService: any;
+  let mockClassificationAuditService: any;
   let mockOcrQueue: any;
   let mockDocRepo: any;
   let mockReqRepo: any;
@@ -87,6 +89,10 @@ describe('BatchUploadProcessor', () => {
       findOne: jest.fn().mockResolvedValue(null),
     };
 
+    mockClassificationAuditService = {
+      logClassification: jest.fn().mockResolvedValue({ id: 'audit-batch-1' }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         BatchUploadProcessor,
@@ -94,6 +100,7 @@ describe('BatchUploadProcessor', () => {
         { provide: TextractService, useValue: mockTextractService },
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: PdfSplitterService, useValue: mockPdfSplitterService },
+        { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },

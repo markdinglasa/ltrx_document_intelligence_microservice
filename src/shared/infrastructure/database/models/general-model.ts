@@ -91,4 +91,5 @@ export enum ENTITY {
 
   // document intelligence
   OCR_REQUEST_HISTORY = 'OCRRequestHistory',
+  CLASSIFICATION_AUDIT = 'ClassificationAudit',
 }

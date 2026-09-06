@@ -102,6 +102,89 @@ describe('BedrockService', () => {
         confidence: 0.88,
       });
     });
+
+    it('should match slash-separated candidate when Bedrock returns single variant', async () => {
+      const claudeResponse = {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              requirementName: 'Transfer Certificate of Title',
+              confidence: 0.94,
+            }),
+          },
+        ],
+      };
+
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: new TextEncoder().encode(JSON.stringify(claudeResponse)),
+      });
+
+      const fullCandidate =
+        'CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title';
+
+      const result = await service.classifyDocument('TRANSFER CERTIFICATE OF TITLE No. 12345', [
+        fullCandidate,
+        'Deed of Absolute Sale',
+      ]);
+
+      expect(result).toEqual({
+        requirementName: fullCandidate,
+        confidence: 0.94,
+      });
+    });
+
+    it('should match acronym via alias when Bedrock returns abbreviation like DOAS', async () => {
+      const claudeResponse = {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              requirementName: 'DOAS',
+              confidence: 0.92,
+            }),
+          },
+        ],
+      };
+
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: new TextEncoder().encode(JSON.stringify(claudeResponse)),
+      });
+
+      const result = await service.classifyDocument('DEED OF ABSOLUTE SALE text', [
+        'Deed of Absolute Sale (notarized)',
+        'Tax Declaration',
+      ]);
+
+      expect(result?.requirementName).toBe('Deed of Absolute Sale (notarized)');
+    });
+
+    it('should match word-reordered name via token overlap', async () => {
+      const claudeResponse = {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              requirementName: 'Notarized Deed of Absolute Sale',
+              confidence: 0.95,
+            }),
+          },
+        ],
+      };
+
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: new TextEncoder().encode(JSON.stringify(claudeResponse)),
+      });
+
+      const result = await service.classifyDocument('DEED OF ABSOLUTE SALE text', [
+        'Deed of Absolute Sale (notarized) (consularized/apostilled if executed abroad)',
+        'Tax Declaration',
+      ]);
+
+      expect(result?.requirementName).toBe(
+        'Deed of Absolute Sale (notarized) (consularized/apostilled if executed abroad)',
+      );
+    });
   });
 
   describe('classifyMultiPageDocument', () => {

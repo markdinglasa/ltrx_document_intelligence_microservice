@@ -15,6 +15,7 @@ import OCRRequestHistoryEntity from '../../../../shared/infrastructure/database/
 import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionEntity from '../../../../shared/infrastructure/database/entities/transaction.entity.js';
 import TransactionServiceEntity from '../../../../shared/infrastructure/database/entities/transaction-service.entity.js';
+import { ClassificationAuditService } from '../../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { ExtractionService } from '../../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../../validation/services/validation.service.js';
@@ -28,6 +29,7 @@ describe('OcrProcessor', () => {
   let mockClassificationService: any;
   let mockExtractionService: any;
   let mockAuditTrailService: any;
+  let mockClassificationAuditService: any;
   let mockDocRepo: any;
   let mockReqRepo: any;
   let mockOcrHistoryRepo: any;
@@ -110,6 +112,10 @@ describe('OcrProcessor', () => {
       }),
     };
 
+    mockClassificationAuditService = {
+      logClassification: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OcrProcessor,
@@ -119,6 +125,7 @@ describe('OcrProcessor', () => {
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: ExtractionService, useValue: mockExtractionService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
+        { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
         { provide: getRepositoryToken(OCRRequestHistoryEntity), useValue: mockOcrHistoryRepo },
@@ -199,6 +206,52 @@ describe('OcrProcessor', () => {
         MOCK_DOC_ID,
         expect.objectContaining({
           originalFileName: expect.stringMatching(/^ctc_of_original_certificate_of_title_t-998877_/i),
+        }),
+      );
+    });
+
+    it('should classify unassigned document, update category to REQUIREMENT, set confidence, and log audit', async () => {
+      mockClassificationService.classifyDocument.mockResolvedValueOnce({
+        requirementId: MOCK_REQ_ID,
+        requirementName: 'Transfer Certificate of Title',
+        confidence: 0.95,
+        confidenceTier: 'HIGH',
+        resolutionMethod: 'SLASH_COMPONENT',
+        requiresManualReview: false,
+      });
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          transactionServiceId: 'ts-1',
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/doc-1.pdf',
+          fileName: 'unknown_file.pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(true);
+      expect(mockClassificationService.classifyDocument).toHaveBeenCalled();
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        MOCK_DOC_ID,
+        expect.objectContaining({
+          requirementId: MOCK_REQ_ID,
+          category: 'REQUIREMENT',
+          classificationConfidence: 0.95,
+          classificationTier: 'HIGH',
+        }),
+      );
+      expect(mockClassificationAuditService.logClassification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: MOCK_DOC_ID,
+          requirementId: MOCK_REQ_ID,
+          confidence: 0.95,
+          confidenceTier: 'HIGH',
+          resolutionMethod: 'SLASH_COMPONENT',
+          wasRerouted: false,
         }),
       );
     });
