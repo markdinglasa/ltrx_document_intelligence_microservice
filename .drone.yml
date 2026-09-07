@@ -49,7 +49,7 @@ steps:
       - export IMAGE_TAG=${DRONE_COMMIT_SHA:0:8}
       - printf "machine github.com\nlogin x-access-token\npassword %s\n" "$GITOPS_TOKEN" > /root/.netrc
       - chmod 600 /root/.netrc
-      - git clone --branch main https://github.com/npcnon/kubemanifest.git /tmp/kubemanifest
+      - git clone --branch main https://github.com/jnoval/kubemanifest.git /tmp/kubemanifest
       - cd /tmp/kubemanifest
       - 'sed -i "s#image: 15.235.164.67:5000/landtrax-ocr-ms:.*#image: 15.235.164.67:5000/landtrax-ocr-ms:$IMAGE_TAG#" applications/landtrax-ocr-ms/deployment.yaml'
       - |
