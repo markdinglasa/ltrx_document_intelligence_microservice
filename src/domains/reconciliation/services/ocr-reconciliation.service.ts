@@ -37,7 +37,7 @@ export class OcrReconciliationService {
    * Fallback cron job running every 15 minutes (or custom interval).
    * Scans for stuck/pending OCR documents older than 15 minutes and re-enqueues up to 50 items.
    */
-  @Cron(process.env.OCR_RECONCILIATION_CRON || '*/15 * * * *')
+  @Cron(process.env.OCR_RECONCILIATION_CRON || '*/1 * * * *')
   async handleCron(): Promise<ReconciliationResult> {
     if (this.isRunning) {
       this.logger.warn('Previous OCR reconciliation job is still running. Skipping this cycle.');

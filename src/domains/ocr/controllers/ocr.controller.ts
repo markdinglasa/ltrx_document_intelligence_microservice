@@ -11,7 +11,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { MessagePattern, Payload } from '@nestjs/microservices';
+import { EventPattern, MessagePattern, Payload } from '@nestjs/microservices';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ProcessBatchDto } from '../dtos/process-batch.dto.js';
 import { ProcessCompositeBatchDto } from '../dtos/process-composite.dto.js';
@@ -70,7 +70,7 @@ export class OcrController {
     return this.ocrService.processBatch(dto);
   }
 
-  @MessagePattern('ocr.process.batch')
+  @EventPattern('ocr.process.batch')
   async processBatch(@Payload() dto: ProcessBatchDto) {
     this.logger.log(`Received message: ocr.process.batch (transaction=${dto.transactionId})`);
     return this.ocrService.processBatch(dto);
@@ -86,7 +86,7 @@ export class OcrController {
     return this.ocrService.processCompositeBatch(dto);
   }
 
-  @MessagePattern('ocr.process.composite')
+  @EventPattern('ocr.process.composite')
   async processCompositeBatch(@Payload() dto: ProcessCompositeBatchDto) {
     this.logger.log(`Received message: ocr.process.composite (transaction=${dto.transactionId})`);
     return this.ocrService.processCompositeBatch(dto);
@@ -101,7 +101,7 @@ export class OcrController {
     return this.ocrService.processReplacement(dto);
   }
 
-  @MessagePattern('ocr.process.replacement')
+  @EventPattern('ocr.process.replacement')
   async processReplacement(@Payload() dto: ProcessReplacementDto) {
     this.logger.log(`Received message: ocr.process.replacement (docId=${dto.documentId})`);
     return this.ocrService.processReplacement(dto);
