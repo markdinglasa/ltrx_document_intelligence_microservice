@@ -1,3 +1,4 @@
+import { getQueueToken } from '@nestjs/bullmq';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Job } from 'bullmq';
@@ -35,6 +36,7 @@ describe('OcrProcessor', () => {
   let mockOcrHistoryRepo: any;
   let mockTxRepo: any;
   let mockTxServiceRepo: any;
+  let mockNotificationQueue: any;
 
   const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
   const MOCK_TX_ID = '6A528C54-7827-48AC-AD78-5E064BEA959D';
@@ -43,6 +45,9 @@ describe('OcrProcessor', () => {
   const MOCK_REQ_ID = '4C5DDBCB-890F-4C4F-B225-D5FDBA8DFE61';
 
   beforeEach(async () => {
+    mockNotificationQueue = {
+      add: jest.fn().mockResolvedValue({ id: 'job-1' }),
+    };
     mockS3Service = {
       downloadFile: jest.fn().mockResolvedValue(Buffer.from('sample pdf content')),
     };
@@ -126,6 +131,7 @@ describe('OcrProcessor', () => {
         { provide: ExtractionService, useValue: mockExtractionService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
+        { provide: getQueueToken('notify_single_queue'), useValue: mockNotificationQueue },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
         { provide: getRepositoryToken(OCRRequestHistoryEntity), useValue: mockOcrHistoryRepo },
