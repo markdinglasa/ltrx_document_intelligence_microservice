@@ -51,9 +51,6 @@ COPY --from=builder --chown=backend:nodejs /app/node_modules ./node_modules
 # Copy built application from builder stage
 COPY --from=builder --chown=backend:nodejs /app/dist ./dist
 
-# Copy necessary files
-COPY --from=builder --chown=backend:nodejs /app/migrations ./migrations
-
 # Create logs directory for Pino logger (must be done as root, then chown)
 USER root
 RUN mkdir -p /app/logs && chown -R backend:nodejs /app/logs && chmod 755 /app/logs
