@@ -12,6 +12,7 @@ import TransactionServiceEntity from '../../../../shared/infrastructure/database
 import { ClassificationAuditService } from '../../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { PdfSplitterService } from '../../../../shared/utils/pdf-splitter.service.js';
+import { DocumentConversionService } from '../../../../shared/utils/document-conversion.service.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
 
 describe('BatchUploadProcessor', () => {
@@ -20,6 +21,7 @@ describe('BatchUploadProcessor', () => {
   let mockTextractService: any;
   let mockClassificationService: any;
   let mockPdfSplitterService: any;
+  let mockDocumentConversionService: any;
   let mockClassificationAuditService: any;
   let mockOcrQueue: any;
   let mockDocRepo: any;
@@ -56,6 +58,10 @@ describe('BatchUploadProcessor', () => {
         { label: 'Requirement 1', buffer: Buffer.from('req 1 pdf') },
         { label: 'Requirement 2', buffer: Buffer.from('req 2 pdf') },
       ]),
+    };
+
+    mockDocumentConversionService = {
+      convertToPdf: jest.fn().mockImplementation((buffer: Buffer) => Promise.resolve(buffer)),
     };
 
     mockOcrQueue = {
@@ -100,6 +106,7 @@ describe('BatchUploadProcessor', () => {
         { provide: TextractService, useValue: mockTextractService },
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: PdfSplitterService, useValue: mockPdfSplitterService },
+        { provide: DocumentConversionService, useValue: mockDocumentConversionService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
         { provide: getQueueToken('notify_single_queue'), useValue: { add: jest.fn() } },

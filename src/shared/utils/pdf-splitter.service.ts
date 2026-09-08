@@ -17,7 +17,23 @@ export class PdfSplitterService extends IPdfSplitterService {
     pageGroups: { label: string; pages: number[] }[],
   ): Promise<{ label: string; buffer: Buffer }[]> {
     try {
-      const sourcePdf = await PDFDocument.load(pdfBuffer);
+      let sourcePdf;
+      try {
+        sourcePdf = await PDFDocument.load(pdfBuffer);
+      } catch (loadError: any) {
+        // Provide a clear, actionable error message for developers
+        if (loadError.message?.includes('No PDF header found')) {
+          throw new Error(
+            `Invalid PDF: The file does not contain a valid PDF header. ` +
+            `This usually means the file is not actually a PDF (it may be an image, ` +
+            `a Word document, or a corrupted file with a .pdf extension). ` +
+            `Original error: ${loadError.message}`,
+          );
+        }
+        throw new Error(
+          `Failed to load PDF for splitting: ${loadError.message}`,
+        );
+      }
       const results: { label: string; buffer: Buffer }[] = [];
 
       for (const group of pageGroups) {

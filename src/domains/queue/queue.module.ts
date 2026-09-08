@@ -12,6 +12,7 @@ import TransactionServiceEntity from '../../shared/infrastructure/database/entit
 import { InternalHttpModule } from '../../shared/infrastructure/http/internal-http.module.js';
 import { IPdfSplitterService } from '../../shared/utils/pdf-splitter.service.abstract.js';
 import { PdfSplitterService } from '../../shared/utils/pdf-splitter.service.js';
+import { DocumentConversionService } from '../../shared/utils/document-conversion.service.js';
 import { ClassificationModule } from '../classification/classification.module.js';
 import { ExtractionModule } from '../extraction/extraction.module.js';
 import { ValidationModule } from '../validation/validation.module.js';
@@ -41,6 +42,7 @@ import { OcrProcessor } from './processors/ocr.processor.js';
   providers: [
     { provide: IPdfSplitterService, useClass: PdfSplitterService },
     PdfSplitterService,
+    DocumentConversionService,
     OcrProcessor,
     BatchUploadProcessor,
   ],
@@ -48,6 +50,7 @@ import { OcrProcessor } from './processors/ocr.processor.js';
     BullModule,
     IPdfSplitterService,
     PdfSplitterService,
+    DocumentConversionService,
   ],
 })
 export class QueueModule {}

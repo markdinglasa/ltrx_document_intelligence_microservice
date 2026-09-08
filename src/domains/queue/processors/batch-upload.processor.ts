@@ -17,6 +17,8 @@ import { ClassificationAuditService } from '../../classification/services/classi
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 
+import { DocumentConversionService } from '../../../shared/utils/document-conversion.service.js';
+
 @Processor(OCR_BATCH_QUEUE)
 export class BatchUploadProcessor extends WorkerHost {
   private readonly logger = new Logger(BatchUploadProcessor.name);
@@ -26,6 +28,7 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly textractService: TextractService,
     private readonly classificationService: ClassificationService,
     private readonly pdfSplitterService: PdfSplitterService,
+    private readonly documentConversionService: DocumentConversionService,
     private readonly classificationAuditService: ClassificationAuditService,
     @InjectQueue(OCR_PROCESSING_QUEUE)
     private readonly ocrProcessingQueue: Queue<OcrJobData>,
@@ -76,10 +79,38 @@ export class BatchUploadProcessor extends WorkerHost {
     }
 
     try {
-      // 1. Download composite PDF from S3
-      const fileBuffer = await this.s3Service.downloadFile(s3Key);
+      // 1. Download file from S3
+      const rawFileBuffer = await this.s3Service.downloadFile(s3Key);
 
-      // 2. Perform OCR on composite PDF
+      // 2. Convert to PDF if necessary (handles images and office documents)
+      let fileBuffer: Buffer;
+      try {
+        fileBuffer = await this.documentConversionService.convertToPdf(rawFileBuffer, fileName);
+        if (fileBuffer !== rawFileBuffer) {
+          this.logger.log(
+            `File '${fileName}' was converted to PDF before processing`,
+          );
+        }
+      } catch (conversionError: any) {
+        const reason = `File conversion failed for '${fileName}': ${conversionError.message}`;
+        this.logger.warn(reason);
+
+        // Gracefully mark the document as failed — do NOT throw/crash the worker
+        if (job.data.documentId) {
+          await this.documentRepo.update(job.data.documentId, {
+            ocrProcessed: true,
+            ocrProcessFailedReason: reason,
+            notes: 'OCR - Failed: File could not be converted to PDF',
+          });
+        }
+
+        return {
+          success: false,
+          reason,
+        };
+      }
+
+      // 3. Perform OCR on the (now guaranteed) PDF
       let ocrResult;
       try {
         ocrResult = await this.textractService.extractTextFromS3(s3Key);
@@ -326,19 +357,45 @@ export class BatchUploadProcessor extends WorkerHost {
     } catch (error: any) {
       this.logger.error(`Error processing batch upload: ${error.message}`, error.stack);
 
+      // Determine if this is a non-recoverable error (retrying won't help)
+      const nonRecoverablePatterns = [
+        'No PDF header found',
+        'Invalid PDF',
+        'Failed to parse PDF',
+        'Unsupported file format',
+        'conversion failed',
+      ];
+      const isNonRecoverable = nonRecoverablePatterns.some((pattern) =>
+        error.message?.includes(pattern),
+      );
+
       // Gracefully persist failure info on the parent document so UI never hangs in "Processing"
       if (job.data.documentId) {
         try {
           await this.documentRepo.update(job.data.documentId, {
             ocrProcessed: true,
             ocrProcessFailedReason: error.message || 'Batch splitting failed',
-            notes: 'OCR - Failed',
+            notes: isNonRecoverable
+              ? `OCR - Failed: ${error.message}`
+              : 'OCR - Failed',
           });
         } catch (dbErr: any) {
           this.logger.error(`Failed to update parent document failure state: ${dbErr.message}`);
         }
       }
 
+      // Non-recoverable errors: complete the job gracefully (no BullMQ retry)
+      if (isNonRecoverable) {
+        this.logger.warn(
+          `Non-recoverable error for job ${job.id} — marking as failed without retry: ${error.message}`,
+        );
+        return {
+          success: false,
+          reason: error.message,
+        };
+      }
+
+      // Transient errors: re-throw so BullMQ retries the job
       throw error;
     }
   }
