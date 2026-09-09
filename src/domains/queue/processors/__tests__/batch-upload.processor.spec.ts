@@ -54,6 +54,7 @@ describe('BatchUploadProcessor', () => {
     };
 
     mockPdfSplitterService = {
+      getPageCount: jest.fn().mockResolvedValue(2),
       splitByPages: jest.fn().mockResolvedValue([
         { label: 'Requirement 1', buffer: Buffer.from('req 1 pdf') },
         { label: 'Requirement 2', buffer: Buffer.from('req 2 pdf') },
@@ -233,6 +234,85 @@ describe('BatchUploadProcessor', () => {
           ocrProcessed: true,
           ocrProcessFailedReason: 'S3 download network error',
           notes: 'OCR - Failed',
+        }),
+      );
+    });
+
+    it('should ignore hallucinated page numbers and route unassigned orphan pages to OTHER_FILES', async () => {
+      // Document has 3 pages
+      mockPdfSplitterService.getPageCount.mockResolvedValue(3);
+
+      // AI returns page 1 for req-1, and invalid page 99 for req-2. Page 2 and 3 are unassigned!
+      mockClassificationService.classifyMultiPageDocument.mockResolvedValue([
+        { requirementId: 'req-1', requirementName: 'Requirement 1', pages: [1], confidence: 0.95 },
+        { requirementId: 'req-2', requirementName: 'Requirement 2', pages: [99], confidence: 0.8 },
+      ]);
+
+      mockPdfSplitterService.splitByPages.mockImplementation(async (_buf: any, groups: any[]) => {
+        return groups.map((g: any) => ({
+          label: g.label,
+          buffer: Buffer.from(`${g.label} buffer`),
+          pages: g.pages,
+        }));
+      });
+
+      const mockJob = {
+        data: {
+          transactionId: 'tx-100',
+          userId: 'user-1',
+          s3Key: 'composite.pdf',
+          fileName: 'composite.pdf',
+          fileSize: 10000,
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(true);
+      // Requirement 1 has valid page [0]
+      // Requirement 2 had [99] which was invalid -> skipped!
+      // Orphan pages [1, 2] (pages 2 and 3) -> collected into 'Other Unclassified Pages'
+      expect(result.splitCount).toBe(2);
+
+      expect(mockPdfSplitterService.splitByPages).toHaveBeenCalledWith(
+        expect.any(Buffer),
+        expect.arrayContaining([
+          expect.objectContaining({ label: 'Requirement 1', pages: [0] }),
+          expect.objectContaining({ label: 'Other Unclassified Pages', pages: [1, 2] }),
+        ]),
+      );
+    });
+
+    it('should gracefully handle non-recoverable TypeError reading node without crashing BullMQ', async () => {
+      mockPdfSplitterService.splitByPages.mockRejectedValueOnce(
+        new TypeError("Cannot read properties of undefined (reading 'node')"),
+      );
+
+      const mockJob = {
+        id: 'job-err-1',
+        data: {
+          documentId: 'doc-node-err',
+          transactionId: 'tx-100',
+          userId: 'user-1',
+          s3Key: 'composite.pdf',
+          fileName: 'composite.pdf',
+          fileSize: 10000,
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(false);
+      expect(result.reason).toContain("reading 'node'");
+
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        'doc-node-err',
+        expect.objectContaining({
+          ocrProcessed: true,
+          ocrProcessFailedReason: expect.stringContaining("reading 'node'"),
+          notes: expect.stringContaining("reading 'node'"),
         }),
       );
     });

@@ -156,18 +156,109 @@ export class BatchUploadProcessor extends WorkerHost {
         },
       );
 
-      // Convert 1-based page numbers to 0-based for pdf-lib
-      const splitGroups = groups.map((g) => ({
-        label: g.requirementName,
-        pages: g.pages.map((p) => p - 1),
-        requirementId: g.requirementId,
-        confidence: g.confidence,
-        confidenceTier: g.confidenceTier,
-        resolutionMethod: g.resolutionMethod,
-        requiresManualReview: g.requiresManualReview,
-      }));
+      // 5. Inspect total page count of source PDF to validate page boundaries
+      const totalPages = await this.pdfSplitterService.getPageCount(fileBuffer);
+      this.logger.log(
+        `Document '${fileName}' has ${totalPages} total page(s). Validating AI classification boundaries...`,
+      );
 
-      // 5. Split PDF into segments
+      // Track all assigned 0-based page indices
+      const assignedPages = new Set<number>();
+      interface SanitizedSplitGroup {
+        label: string;
+        pages: number[];
+        requirementId: string | null;
+        confidence: number;
+        confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
+        resolutionMethod?: string;
+        requiresManualReview?: boolean;
+      }
+      const sanitizedGroups: SanitizedSplitGroup[] = [];
+
+      for (const g of groups) {
+        const rawPages = Array.isArray(g.pages) ? g.pages : [];
+        // Convert 1-based page numbers from AI into 0-based, filter valid bounds [0..totalPages - 1]
+        const validGroupPages = Array.from(
+          new Set(
+            rawPages
+              .map((p) => (typeof p === 'number' ? p - 1 : NaN))
+              .filter((p) => Number.isInteger(p) && p >= 0 && p < totalPages),
+          ),
+        ).sort((a, b) => a - b);
+
+        if (validGroupPages.length === 0) {
+          this.logger.warn(
+            `Classification group '${g.requirementName}' has no valid pages within [0..${totalPages - 1}] (AI provided: [${rawPages.join(', ')}]). Skipping empty group.`,
+          );
+          continue;
+        }
+
+        if (validGroupPages.length < rawPages.length) {
+          const invalidPages = rawPages.filter(
+            (p) => typeof p !== 'number' || !Number.isInteger(p) || p - 1 < 0 || p - 1 >= totalPages,
+          );
+          this.logger.warn(
+            `Group '${g.requirementName}': Ignored invalid/hallucinated page indices [${invalidPages.join(', ')}]. Kept 0-based pages: [${validGroupPages.join(', ')}].`,
+          );
+        }
+
+        for (const p of validGroupPages) {
+          assignedPages.add(p);
+        }
+
+        sanitizedGroups.push({
+          label: g.requirementName,
+          pages: validGroupPages,
+          requirementId: g.requirementId,
+          confidence: g.confidence,
+          confidenceTier: g.confidenceTier,
+          resolutionMethod: g.resolutionMethod,
+          requiresManualReview: g.requiresManualReview,
+        });
+      }
+
+      // Check for orphan/unassigned pages in the document and route them to Other Files
+      const orphanPages: number[] = [];
+      for (let p = 0; p < totalPages; p++) {
+        if (!assignedPages.has(p)) {
+          orphanPages.push(p);
+        }
+      }
+
+      if (orphanPages.length > 0) {
+        this.logger.warn(
+          `Document '${fileName}' has ${orphanPages.length} unassigned/orphan page(s): [${orphanPages.map((p) => p + 1).join(', ')}]. Collecting into Other Files.`,
+        );
+        sanitizedGroups.push({
+          label: 'Other Unclassified Pages',
+          pages: orphanPages,
+          requirementId: null,
+          confidence: 1.0,
+          confidenceTier: 'HIGH' as const,
+          resolutionMethod: 'FALLBACK_ORPHAN_PAGES',
+          requiresManualReview: true,
+        });
+      }
+
+      // Fallback: If all groups were invalid and document has pages, route entire document to Other Files
+      if (sanitizedGroups.length === 0 && totalPages > 0) {
+        this.logger.warn(
+          `All classification groups for '${fileName}' were empty or invalid. Routing all ${totalPages} page(s) to Other Files.`,
+        );
+        sanitizedGroups.push({
+          label: 'Other Unclassified Pages',
+          pages: Array.from({ length: totalPages }, (_, i) => i),
+          requirementId: null,
+          confidence: 0,
+          confidenceTier: 'LOW' as const,
+          resolutionMethod: 'FALLBACK_ALL_PAGES',
+          requiresManualReview: true,
+        });
+      }
+
+      const splitGroups = sanitizedGroups;
+
+      // 6. Split PDF into segments
       const splitPdfs = await this.pdfSplitterService.splitByPages(fileBuffer, splitGroups);
 
       // 6. Upload segments and create child Document entities
@@ -364,6 +455,10 @@ export class BatchUploadProcessor extends WorkerHost {
         'Failed to parse PDF',
         'Unsupported file format',
         'conversion failed',
+        "reading 'node'",
+        'Cannot read properties of undefined',
+        'has no pages',
+        'Failed to extract pages',
       ];
       const isNonRecoverable = nonRecoverablePatterns.some((pattern) =>
         error.message?.includes(pattern),

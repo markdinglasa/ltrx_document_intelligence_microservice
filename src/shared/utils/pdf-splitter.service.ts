@@ -34,12 +34,49 @@ export class PdfSplitterService extends IPdfSplitterService {
           `Failed to load PDF for splitting: ${loadError.message}`,
         );
       }
-      const results: { label: string; buffer: Buffer }[] = [];
+      const totalPages = sourcePdf.getPageCount();
+      const results: { label: string; buffer: Buffer; pages?: number[] }[] = [];
 
       for (const group of pageGroups) {
+        const rawPages = Array.isArray(group.pages) ? group.pages : [];
+        const validPages = Array.from(
+          new Set(
+            rawPages.filter(
+              (p) => typeof p === 'number' && Number.isInteger(p) && p >= 0 && p < totalPages,
+            ),
+          ),
+        ).sort((a, b) => a - b);
+
+        if (validPages.length === 0) {
+          this.logger.warn(
+            `Skipping split group '${group.label}': No valid pages found within document bounds [0..${totalPages - 1}]. Requested pages: [${rawPages.join(', ')}]`,
+          );
+          continue;
+        }
+
+        const dropped = rawPages.filter(
+          (p) => typeof p !== 'number' || !Number.isInteger(p) || p < 0 || p >= totalPages,
+        );
+        if (dropped.length > 0) {
+          this.logger.warn(
+            `Group '${group.label}': Dropped out-of-bounds page indices [${dropped.join(', ')}] for document with ${totalPages} total pages. Keeping: [${validPages.join(', ')}]`,
+          );
+        }
+
         const newPdf = await PDFDocument.create();
-        const copiedPages = await newPdf.copyPages(sourcePdf, group.pages);
-        
+        let copiedPages;
+        try {
+          copiedPages = await newPdf.copyPages(sourcePdf, validPages);
+        } catch (copyErr: any) {
+          this.logger.error(
+            `Failed to copy pages [${validPages.join(', ')}] for group '${group.label}': ${copyErr.message}`,
+            copyErr.stack,
+          );
+          throw new Error(
+            `Failed to extract pages [${validPages.join(', ')}] for '${group.label}': ${copyErr.message}`,
+          );
+        }
+
         for (const page of copiedPages) {
           newPdf.addPage(page);
         }
@@ -48,6 +85,7 @@ export class PdfSplitterService extends IPdfSplitterService {
         results.push({
           label: group.label,
           buffer: Buffer.from(newPdfBytes),
+          pages: validPages,
         });
       }
 
