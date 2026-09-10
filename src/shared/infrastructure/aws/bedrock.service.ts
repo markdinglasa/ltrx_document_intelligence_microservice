@@ -343,9 +343,11 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
           .filter((f: { field: string; fieldName: string }) => f.field.length > 0);
       }
       return [];
-    } catch (error) {
-      this.logger.error('Error extracting fields', error);
-      throw error;
+    } catch (error: any) {
+      this.logger.warn(
+        `Failed to extract fields from document via Bedrock: ${error?.message || error}. Proceeding with empty fields.`,
+      );
+      return [];
     }
   }
 
@@ -377,12 +379,91 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     const parsedBody = JSON.parse(responseBody);
 
     const textContent = parsedBody.content?.[0]?.text || '';
-    // SONARQUBE ISSUE: Simplify this regular expression to reduce its runtime, as it has super-linear performance due to backtracking.sonarqube(typescript:S8786)
-    const jsonMatch = textContent.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      return JSON.parse(jsonMatch[0]);
-    }
+    return extractJsonFromText(textContent);
+  }
+}
 
-    return JSON.parse(textContent);
+/**
+ * Safely extracts and parses JSON from raw LLM output text.
+ * Handles markdown code fences, balanced brace/bracket tracking (avoiding
+ * greedy regex trapping of trailing commentary/braces), and trailing comma cleanup.
+ */
+export function extractJsonFromText(text: string): any {
+  if (!text || !text.trim()) {
+    throw new Error('Empty text received from LLM');
+  }
+
+  let cleaned = text.trim();
+
+  // 1. Strip markdown code fences if present (```json ... ``` or ``` ...)
+  const codeBlockMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (codeBlockMatch?.[1]) {
+    cleaned = codeBlockMatch[1].trim();
+  }
+
+  // 2. Locate the first '{' or '['
+  const firstBrace = cleaned.indexOf('{');
+  const firstBracket = cleaned.indexOf('[');
+  let startIndex = -1;
+  let isObject = true;
+
+  if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
+    startIndex = firstBrace;
+    isObject = true;
+  } else if (firstBracket !== -1) {
+    startIndex = firstBracket;
+    isObject = false;
+  }
+
+  if (startIndex === -1) {
+    return JSON.parse(cleaned);
+  }
+
+  // 3. Scan forward with brace/bracket counting, skipping string literals and escape sequences
+  const openChar = isObject ? '{' : '[';
+  const closeChar = isObject ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let isEscaped = false;
+  let endIndex = -1;
+
+  for (let i = startIndex; i < cleaned.length; i++) {
+    const char = cleaned[i];
+
+    if (inString) {
+      if (isEscaped) {
+        isEscaped = false;
+      } else if (char === '\\') {
+        isEscaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+    } else {
+      if (char === '"') {
+        inString = true;
+      } else if (char === openChar) {
+        depth++;
+      } else if (char === closeChar) {
+        depth--;
+        if (depth === 0) {
+          endIndex = i;
+          break;
+        }
+      }
+    }
+  }
+
+  const jsonCandidate =
+    endIndex !== -1
+      ? cleaned.substring(startIndex, endIndex + 1)
+      : cleaned.substring(startIndex);
+
+  // 4. Try parsing extracted balanced slice
+  try {
+    return JSON.parse(jsonCandidate);
+  } catch {
+    // 5. Cleanup trailing commas before closing braces/brackets and retry
+    const sanitized = jsonCandidate.replace(/,\s*([}\]])/g, '$1');
+    return JSON.parse(sanitized);
   }
 }

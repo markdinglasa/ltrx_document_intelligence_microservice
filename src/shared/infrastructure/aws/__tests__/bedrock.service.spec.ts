@@ -1,7 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
-import { BedrockService } from '../bedrock.service.js';
+import { BedrockService, extractJsonFromText } from '../bedrock.service.js';
 
 jest.mock('@aws-sdk/client-bedrock-runtime');
 
@@ -359,6 +359,95 @@ describe('BedrockService', () => {
         fieldName: 'Unit No.',
         value: null,
         confidence: 0,
+      });
+    });
+
+    it('should cleanly parse JSON when Bedrock includes trailing commentary with extra braces', async () => {
+      // Simulates the exact bug: LLM outputs valid JSON followed by explanatory text with curly braces
+      const rawClaudeOutput = `\`\`\`json
+{
+  "fields": [
+    { "fieldName": "Title No.", "value": "T-9999", "confidence": 0.99 }
+  ]
+}
+\`\`\`
+
+Note: Found the title number on line 1. If you need {additional_help}, please specify.`;
+
+      const claudeResponse = {
+        content: [{ type: 'text', text: rawClaudeOutput }],
+      };
+
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: new TextEncoder().encode(JSON.stringify(claudeResponse)),
+      });
+
+      const result = await service.extractFields('sample text', ['Title No.']);
+
+      expect(result).toHaveLength(1);
+      expect(result[0]).toEqual({
+        field: 'Title No.',
+        fieldName: 'Title No.',
+        value: 'T-9999',
+        confidence: 0.99,
+      });
+    });
+
+    it('should cleanly parse JSON with trailing commas', async () => {
+      const rawClaudeOutput = `{
+  "fields": [
+    { "fieldName": "Owner", "value": "Mark", "confidence": 0.9, },
+  ],
+}`;
+
+      const claudeResponse = {
+        content: [{ type: 'text', text: rawClaudeOutput }],
+      };
+
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: new TextEncoder().encode(JSON.stringify(claudeResponse)),
+      });
+
+      const result = await service.extractFields('sample text', ['Owner']);
+
+      expect(result).toHaveLength(1);
+      expect(result[0].value).toBe('Mark');
+    });
+
+    it('should gracefully return empty array when extraction throws an unparseable error', async () => {
+      const claudeResponse = {
+        content: [{ type: 'text', text: 'Totally unparseable non-json gibberish' }],
+      };
+
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: new TextEncoder().encode(JSON.stringify(claudeResponse)),
+      });
+
+      const result = await service.extractFields('sample text', ['Title No.']);
+
+      expect(result).toEqual([]);
+    });
+  });
+
+  describe('extractJsonFromText', () => {
+    it('should extract balanced object even when surrounded by text and extra braces', () => {
+      const input = `Here is the data: {"name": "test", "nested": {"a": 1}} Extra note with {another_brace}`;
+      const result = extractJsonFromText(input);
+      expect(result).toEqual({ name: 'test', nested: { a: 1 } });
+    });
+
+    it('should extract balanced array from text', () => {
+      const input = `Result: [{"id": 1}, {"id": 2}] and some text`;
+      const result = extractJsonFromText(input);
+      expect(result).toEqual([{ id: 1 }, { id: 2 }]);
+    });
+
+    it('should handle strings with escaped quotes and braces inside strings', () => {
+      const input = `{"message": "Hello \\"world\\" with {braces} inside", "count": 5} and trailing {text}`;
+      const result = extractJsonFromText(input);
+      expect(result).toEqual({
+        message: 'Hello "world" with {braces} inside',
+        count: 5,
       });
     });
   });
