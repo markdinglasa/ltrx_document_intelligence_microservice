@@ -9,7 +9,7 @@ import ExtractedFieldEntity from './extracted-field.entity.js';
 
 @Entity(Entities.DOCUMENT)
 export default class DocumentEntity extends LineEntity {
-  @Column({ name: 'FileURL', type: 'varchar', length: 500, nullable: false })
+  @Column({ name: 'FileURL', type: 'nvarchar', nullable: false })
   fileURL!: string;
 
   @Column({ name: 'Category', type: 'varchar', length: 255, nullable: false })
@@ -21,7 +21,7 @@ export default class DocumentEntity extends LineEntity {
   @Column({ name: 'FileSize', type: 'bigint', nullable: false })
   fileSize!: number;
 
-  @Column({ name: 'OriginalFileName', type: 'varchar', length: 255, nullable: true })
+  @Column({ name: 'OriginalFileName', type: 'nvarchar', nullable: true })
   originalFileName?: string;
 
   @Column({ name: 'TransactionId', type: 'varchar', nullable: true })
@@ -59,7 +59,7 @@ export default class DocumentEntity extends LineEntity {
   @Column({ name: 'OCRConfidence', type: 'decimal', precision: 5, scale: 2, nullable: false })
   ocrConfidence!: number;
 
-  @Column({ name: 'OCRProcessFailedReason', type: 'varchar', length: 255, nullable: true })
+  @Column({ name: 'OCRProcessFailedReason', type: 'nvarchar', nullable: true })
   ocrProcessFailedReason!: string | null;
 
   @Column({ name: 'OCRProcessedDate', type: 'datetime', nullable: false })
