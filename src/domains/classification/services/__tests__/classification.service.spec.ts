@@ -307,6 +307,52 @@ describe('ClassificationService', () => {
       expect(groups[0].pages).toEqual([1, 2]);
     });
 
+    it('should keep noncontiguous groups of the same requirement separate', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_DOAS,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_RECEIPT,
+            requirementCode: 'TTR-REQ-015',
+            name: 'Official Receipt',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyMultiPageDocument.mockResolvedValueOnce([
+        { requirementName: 'Deed of Absolute Sale', pages: [1], confidence: 0.95 },
+        { requirementName: 'Official Receipt', pages: [2], confidence: 0.92 },
+        { requirementName: 'Deed of Absolute Sale', pages: [3], confidence: 0.94 },
+      ]);
+
+      const groups = await service.classifyMultiPageDocument(
+        [
+          { pageNumber: 1, text: 'Deed' },
+          { pageNumber: 2, text: 'Receipt' },
+          { pageNumber: 3, text: 'Deed again' },
+        ],
+        MOCK_SERVICE_ID,
+      );
+
+      expect(groups.map((group) => group.requirementId)).toEqual([
+        MOCK_REQ_DOAS,
+        MOCK_REQ_RECEIPT,
+        MOCK_REQ_DOAS,
+      ]);
+      expect(groups.map((group) => group.pages)).toEqual([[1], [2], [3]]);
+    });
+
     it('should fallback to continuation heuristics when page 2 acknowledgment is unclassified', async () => {
       mockServiceChecklistRepo.find.mockResolvedValue([
         {

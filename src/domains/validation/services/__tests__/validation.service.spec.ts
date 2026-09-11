@@ -90,37 +90,18 @@ describe('ValidationService', () => {
       expect(result.message).toBe('The selected file has already been uploaded for this transaction.');
     });
 
-    it('should return isDuplicate=true when requirement is already processed in transaction', async () => {
-      mockDocRepo.findOne
-        .mockResolvedValueOnce(null) // no file duplicate
-        .mockResolvedValueOnce({ id: 'doc-existing', requirementId: MOCK_REQ_ID, transactionId: MOCK_TX_ID }); // requirement duplicate
-
-      mockReqRepo.findOne.mockResolvedValueOnce({ id: MOCK_REQ_ID, name: 'Transfer Certificate of Title' });
-
+    it('does not reject a distinct document solely because the requirement already has a document', async () => {
+      mockDocRepo.findOne.mockResolvedValueOnce(null);
       const result = await service.checkDuplicate('new-title.pdf', 2048, MOCK_TX_ID, MOCK_REQ_ID);
 
-      expect(result.isDuplicate).toBe(true);
-      expect(result.message).toBe("The requirement 'Transfer Certificate of Title' has already been processed for this transaction.");
+      expect(result.isDuplicate).toBe(false);
     });
 
-    it('should return isDuplicate=true when mapped requirement is already processed in transaction', async () => {
-      mockDocRepo.findOne
-        .mockResolvedValueOnce(null) // no file duplicate
-        .mockResolvedValueOnce(null) // no direct requirement duplicate
-        .mockResolvedValueOnce({ id: 'doc-mapped', requirementId: MOCK_REQ_TARGET, transactionId: MOCK_TX_ID }); // mapped requirement duplicate
-
-      mockReqMapRepo.findOne.mockResolvedValueOnce({
-        sourceRequirementId: MOCK_REQ_SOURCE,
-        targetRequirementId: MOCK_REQ_TARGET,
-        serviceId: MOCK_SERVICE_ID,
-      });
-
-      mockReqRepo.findOne.mockResolvedValueOnce({ id: MOCK_REQ_SOURCE, name: 'Deed of Absolute Sale' });
-
+    it('does not apply requirement mappings as a duplicate rule', async () => {
+      mockDocRepo.findOne.mockResolvedValueOnce(null);
       const result = await service.checkDuplicate('deed.pdf', 2048, MOCK_TX_ID, MOCK_REQ_SOURCE, MOCK_SERVICE_ID);
 
-      expect(result.isDuplicate).toBe(true);
-      expect(result.message).toBe("The requirement 'Deed of Absolute Sale' has already been processed for this transaction.");
+      expect(result.isDuplicate).toBe(false);
     });
 
     it('should return isDuplicate=false when file and requirement are not duplicates', async () => {
@@ -185,28 +166,24 @@ describe('ValidationService', () => {
       expect(mockReqRepo.findOne).not.toHaveBeenCalled();
     });
 
-    it('should enforce maxFiles constraint when existing count reaches limit', async () => {
+    it('does not enforce maxFiles; assignment capacity belongs to the guard service', async () => {
       mockReqRepo.findOne.mockResolvedValueOnce({
         id: MOCK_REQ_ID,
         maxFiles: 2,
       });
-      mockDocRepo.count.mockResolvedValueOnce(2); // already 2 files exist
-
       const result = await service.validateFile('another.pdf', 1024, 'application/pdf', MOCK_REQ_ID, MOCK_TX_SRV_ID, 1);
-      expect(result.valid).toBe(false);
-      expect(result.message).toContain('maximum of 2 file(s)');
+      expect(result.valid).toBe(true);
+      expect(mockDocRepo.count).not.toHaveBeenCalled();
     });
 
-    it('should enforce maxFiles constraint using transactionId fallback when transactionServiceId is null', async () => {
+    it('does not enforce maxFiles when transactionServiceId is null', async () => {
       mockReqRepo.findOne.mockResolvedValueOnce({
         id: MOCK_REQ_ID,
         maxFiles: 1,
       });
-      mockDocRepo.count.mockResolvedValueOnce(1); // already 1 file exists
-
       const result = await service.validateFile('second.pdf', 1024, 'application/pdf', MOCK_REQ_ID, null, 1, MOCK_TX_ID);
-      expect(result.valid).toBe(false);
-      expect(result.message).toContain('maximum of 1 file(s)');
+      expect(result.valid).toBe(true);
+      expect(mockDocRepo.count).not.toHaveBeenCalled();
     });
   });
 

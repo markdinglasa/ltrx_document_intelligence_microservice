@@ -71,33 +71,9 @@ export class ValidationService extends IValidationService {
         return { valid: false, message: 'Requirement not found' };
       }
 
-      // 1. Validate max file count
-      if (requirement.maxFiles && (transactionServiceId || transactionId)) {
-        const whereClause: any = {
-          requirementId: requirement.id,
-          deletedDate: IsNull(),
-        };
-        const sanitizedTxSrvId = sanitizeGuid(transactionServiceId);
-        const sanitizedTxId = sanitizeGuid(transactionId);
-        if (sanitizedTxSrvId) {
-          whereClause.transactionServiceId = sanitizedTxSrvId;
-        } else if (sanitizedTxId) {
-          whereClause.transactionId = sanitizedTxId;
-        }
+      // Assignment capacity is enforced by RequirementDocumentGuardService.
 
-        const existingCount = await this.documentRepository.count({
-          where: whereClause,
-        });
-        const totalAfterUpload = existingCount + incomingFileCount;
-        if (totalAfterUpload > requirement.maxFiles) {
-          return {
-            valid: false,
-            message: `Upload would exceed the maximum of ${requirement.maxFiles} file(s). Currently ${existingCount} file(s), attempting to add ${incomingFileCount}.`,
-          };
-        }
-      }
-
-      // 2. Validate max file size (MB converted to bytes)
+      // Validate max file size (MB converted to bytes)
       if (requirement.maxFileSize) {
         const maxSizeBytes = Number(requirement.maxFileSize) * 1024 * 1024;
         if (fileSize > maxSizeBytes) {
@@ -240,66 +216,6 @@ export class ValidationService extends IValidationService {
             isDuplicate: true,
             message: 'The selected file has already been uploaded for this transaction.',
           };
-        }
-      }
-
-      // 2. Requirement / Requirement-Mapping duplicate check within transaction
-      if (sanitizedReqId && sanitizedTxId) {
-        const existingReqDoc = await this.documentRepository.findOne({
-          where: {
-            transactionId: sanitizedTxId,
-            requirementId: sanitizedReqId,
-            deletedDate: IsNull(),
-          },
-        });
-
-        if (existingReqDoc) {
-          const req = await this.requirementRepository.findOne({
-            where: { id: sanitizedReqId, deletedDate: IsNull() },
-          });
-          const reqName = req?.name || 'specified';
-          return {
-            isDuplicate: true,
-            message: `The requirement '${reqName}' has already been processed for this transaction.`,
-          };
-        }
-
-        if (sanitizedServiceId) {
-          const mapping = await this.requirementMappingRepo.findOne({
-            where: [
-              { sourceRequirementId: sanitizedReqId, serviceId: sanitizedServiceId, deletedDate: IsNull() },
-              { targetRequirementId: sanitizedReqId, serviceId: sanitizedServiceId, deletedDate: IsNull() },
-            ],
-          });
-
-          if (mapping) {
-            const relatedReqId =
-              mapping.sourceRequirementId === sanitizedReqId
-                ? mapping.targetRequirementId
-                : mapping.sourceRequirementId;
-
-            const sanitizedRelatedReqId = sanitizeGuid(relatedReqId);
-            if (sanitizedRelatedReqId && sanitizedRelatedReqId !== sanitizedReqId) {
-              const existingMappedDoc = await this.documentRepository.findOne({
-                where: {
-                  transactionId: sanitizedTxId,
-                  requirementId: sanitizedRelatedReqId,
-                  deletedDate: IsNull(),
-                },
-              });
-
-              if (existingMappedDoc) {
-                const req = await this.requirementRepository.findOne({
-                  where: { id: sanitizedReqId, deletedDate: IsNull() },
-                });
-                const reqName = req?.name || 'specified';
-                return {
-                  isDuplicate: true,
-                  message: `The requirement '${reqName}' has already been processed for this transaction.`,
-                };
-              }
-            }
-          }
         }
       }
 

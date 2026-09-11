@@ -4,7 +4,7 @@ import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Job, Queue } from 'bullmq';
 import { randomUUID } from 'node:crypto';
-import { IsNull, Not, Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import {
   OCR_BATCH_QUEUE,
   OCR_MODULE_NAME,
@@ -32,6 +32,7 @@ import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 
 import { DocumentConversionService } from '../../../shared/utils/document-conversion.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
+import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 
 @Processor(OCR_BATCH_QUEUE)
 export class BatchUploadProcessor extends WorkerHost {
@@ -44,6 +45,7 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly pdfSplitterService: PdfSplitterService,
     private readonly documentConversionService: DocumentConversionService,
     private readonly validationService: ValidationService,
+    private readonly requirementDocumentGuardService: RequirementDocumentGuardService,
     private readonly classificationAuditService: ClassificationAuditService,
     private readonly auditTrailService: AuditTrailService,
     @InjectQueue(OCR_PROCESSING_QUEUE)
@@ -401,55 +403,72 @@ export class BatchUploadProcessor extends WorkerHost {
           }
         }
 
-        // Enforce maxFiles validation: if requirement already reached its limit, route to Other Files
-        // Exclude the parent composite document itself so it doesn't artificially count towards the limit!
-        if (groupInfo.requirementId) {
-          const maxFiles = requirement?.maxFiles ?? 1;
-          const currentCount = await this.documentRepo.count({
-            where: {
-              transactionId,
-              ...(transactionServiceId ? { transactionServiceId } : {}),
-              requirementId: groupInfo.requirementId,
-              id: job.data.documentId ? Not(job.data.documentId) : undefined,
-              deletedDate: IsNull(),
-            },
+        const contentHash = this.requirementDocumentGuardService.hashContent(split.buffer);
+        let savedDoc: DocumentEntity;
+        const createDocument = (repository: Repository<DocumentEntity>) =>
+          repository.create({
+            fileURL: splitKey,
+            category: finalCategory,
+            userId,
+            fileSize: split.buffer.length,
+            originalFileName: formattedFileName,
+            contentHash,
+            transactionId,
+            transactionServiceId: transactionServiceId || null,
+            requirementId: finalRequirementId,
+            parentDocumentId: job.data.documentId || null,
+            type: 'application/pdf',
+            isOCR: true,
+            ocrProcessed: false,
+            ocrText: '',
+            ocrConfidence: 0,
+            classificationConfidence: groupInfo.confidence,
+            classificationTier: groupInfo.confidenceTier,
+            ocrProcessFailedReason: null,
+            notes,
+            ocrProcessedDate: new Date(),
           });
 
-          if (currentCount >= maxFiles) {
-            this.logger.warn(
-              `Requirement '${requirement?.name || split.label}' has reached its max files limit (${maxFiles}) for transaction ${transactionId}. Routing segment to Other Files.`,
-            );
-            finalCategory = 'OTHER_FILES';
-            finalRequirementId = null;
-            wasRerouted = true;
-            rerouteReason = `Max files (${maxFiles}) limit reached for requirement '${requirement?.name || split.label}'. Placed in Other Files.`;
-            notes = rerouteReason;
+        if (finalRequirementId) {
+          const guarded = await this.requirementDocumentGuardService.withAssignmentGuard(
+            {
+              transactionId,
+              transactionServiceId,
+              requirementId: finalRequirementId,
+              fileName: formattedFileName,
+              fileSize: split.buffer.length,
+              contentHash,
+              source: 'COMPOSITE_UPLOAD',
+            },
+            async (decision, manager) => {
+              if (!decision.allowed) {
+                finalCategory = 'OTHER_FILES';
+                finalRequirementId = null;
+                wasRerouted = true;
+                rerouteReason = decision.message || 'Requirement assignment rejected.';
+                notes = rerouteReason;
+              }
+              return manager.getRepository(DocumentEntity).save(
+                createDocument(manager.getRepository(DocumentEntity)),
+              );
+            },
+          );
+          savedDoc = guarded.result;
+
+          if (!guarded.decision.allowed) {
+            await this.notificationQueue.add('mismatch_notification', {
+              triggerUserId: userId,
+              payload: {
+                userId,
+                type: 'DOCUMENT_MISMATCH_WARNING',
+                details: guarded.decision.message,
+                link: `/transactions/${transactionId}`,
+              },
+            });
           }
+        } else {
+          savedDoc = await this.documentRepo.save(createDocument(this.documentRepo));
         }
-
-        const newDoc = this.documentRepo.create({
-          fileURL: splitKey,
-          category: finalCategory,
-          userId,
-          fileSize: split.buffer.length,
-          originalFileName: formattedFileName,
-          transactionId,
-          transactionServiceId: transactionServiceId || null,
-          requirementId: finalRequirementId,
-          parentDocumentId: job.data.documentId || null,
-          type: 'application/pdf',
-          isOCR: true,
-          ocrProcessed: false,
-          ocrText: '',
-          ocrConfidence: 0,
-          classificationConfidence: groupInfo.confidence,
-          classificationTier: groupInfo.confidenceTier,
-          ocrProcessFailedReason: null,
-          notes,
-          ocrProcessedDate: new Date(),
-        });
-
-        const savedDoc = await this.documentRepo.save(newDoc);
         createdDocuments.push(savedDoc);
 
         // Record classification audit telemetry for this segment

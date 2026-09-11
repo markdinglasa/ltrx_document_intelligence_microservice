@@ -1,4 +1,4 @@
-import { AfterLoad, Column, Entity, JoinColumn, ManyToOne, OneToMany } from 'typeorm';
+import { AfterLoad, Column, Entity, Index, JoinColumn, ManyToOne, OneToMany } from 'typeorm';
 import { Entities } from '../models/general.model';
 import { LineEntity } from './general.entity';
 import RequirementEntity from './requirement.entity';
@@ -20,6 +20,10 @@ export default class DocumentEntity extends LineEntity {
 
   @Column({ name: 'FileSize', type: 'bigint', nullable: false })
   fileSize!: number;
+
+  @Index('IX_Document_ContentHash')
+  @Column({ name: 'ContentHash', type: 'varchar', length: 64, nullable: true })
+  contentHash?: string | null;
 
   @Column({ name: 'OriginalFileName', type: 'nvarchar', nullable: true })
   originalFileName?: string;

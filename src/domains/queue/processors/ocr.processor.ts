@@ -4,7 +4,7 @@ import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Job, Queue } from 'bullmq';
 import { randomUUID } from 'node:crypto';
-import { IsNull, Not, Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import {
   OCR_MODULE_NAME,
   OCR_PROCESSING_QUEUE,
@@ -29,6 +29,7 @@ import { ClassificationAuditService } from '../../classification/services/classi
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
+import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { OcrJobData } from '../ocr-queue.constants.js';
 
 @Processor(OCR_PROCESSING_QUEUE)
@@ -39,6 +40,7 @@ export class OcrProcessor extends WorkerHost {
     private readonly s3Service: S3Service,
     private readonly textractService: TextractService,
     private readonly validationService: ValidationService,
+    private readonly requirementDocumentGuardService: RequirementDocumentGuardService,
     private readonly classificationService: ClassificationService,
     private readonly extractionService: ExtractionService,
     private readonly auditTrailService: AuditTrailService,
@@ -236,40 +238,50 @@ export class OcrProcessor extends WorkerHost {
         }
       }
 
-      // 4b. Post-Classification Duplicate & MaxFiles Guard:
-      // If the requirement already reached its maxFiles limit, route to Other Files and skip duplicate extraction
+      // 4b. Centralized duplicate and maxFiles guard.
       if (activeRequirementId && isValidGuid(activeRequirementId)) {
-        const requirement = await this.requirementRepo.findOne({
-          where: { id: activeRequirementId, deletedDate: IsNull() },
-        });
-        const maxFiles = requirement?.maxFiles ?? 1;
-
-        const existingActiveCount = await this.documentRepo.count({
-          where: {
+        const contentHash = this.requirementDocumentGuardService.hashContent(fileBuffer);
+        const guarded = await this.requirementDocumentGuardService.withAssignmentGuard(
+          {
             transactionId,
-            ...(transactionServiceId ? { transactionServiceId } : {}),
+            transactionServiceId,
             requirementId: activeRequirementId,
-            id: Not(documentId),
-            deletedDate: IsNull(),
+            documentId,
+            fileName,
+            fileSize: Number(job.data.fileSize || fileBuffer.length),
+            contentHash,
+            source: job.data.parentDocumentId
+              ? 'COMPOSITE_UPLOAD'
+              : job.data.isReplacement
+                ? 'OCR_RECLASSIFICATION'
+                : 'DIRECT_UPLOAD',
           },
-        });
+          async (decision, manager) => {
+            const documentRepository = manager.getRepository(DocumentEntity);
+            if (decision.allowed) {
+              await documentRepository.update(documentId, { contentHash });
+            } else {
+              await documentRepository.update(documentId, {
+                category: 'OTHER_FILES',
+                requirementId: null,
+                contentHash,
+                ocrProcessed: true,
+                ocrText: ocrResult.text.substring(0, 255),
+                ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
+                ocrProcessFailedReason: decision.message,
+                notes: decision.message,
+                ocrProcessedDate: new Date(),
+              });
+            }
+            return decision;
+          },
+        );
 
-        if (existingActiveCount >= maxFiles) {
-          const failureReason = `Requirement '${requirementName}' has already reached its maximum allowed file(s) (${maxFiles}).`;
+        if (!guarded.decision.allowed) {
+          const failureReason = guarded.decision.message || 'Requirement assignment rejected.';
           this.logger.warn(
-            `Document ${documentId} for transaction ${transactionId} exceeds maxFiles (${maxFiles}) for requirement '${requirementName}'. Re-routing to Other Files and skipping duplicate extraction.`,
+            `Document ${documentId} for transaction ${transactionId} was rerouted to OTHER_FILES: ${failureReason}`,
           );
-
-          await this.documentRepo.update(documentId, {
-            category: 'OTHER_FILES',
-            requirementId: null,
-            ocrProcessed: true,
-            ocrText: ocrResult.text.substring(0, 255),
-            ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
-            ocrProcessFailedReason: failureReason,
-            notes: failureReason,
-            ocrProcessedDate: new Date(),
-          });
 
           await this.classificationAuditService.logClassification({
             documentId,
@@ -420,6 +432,7 @@ export class OcrProcessor extends WorkerHost {
         ocrProcessed: true,
         ocrText: ocrResult.text.substring(0, 255), // schema varchar(255)
         ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
+        contentHash: this.requirementDocumentGuardService.hashContent(fileBuffer),
         ocrProcessFailedReason: null,
         ocrProcessedDate: new Date(),
       });

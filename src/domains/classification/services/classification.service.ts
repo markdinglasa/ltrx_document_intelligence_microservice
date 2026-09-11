@@ -6,13 +6,13 @@ import RequirementMappingEntity from '../../../shared/infrastructure/database/en
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import ServiceChecklistEntity from '../../../shared/infrastructure/database/entities/service-checklist.entity.js';
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
-import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
 import {
   computeTokenOverlapRatio,
   getConfidenceTier,
   matchesDocumentAlias,
   tokenizeText,
 } from '../constants/document-aliases.js';
+import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
 import {
   ClassificationContext,
   ClassificationResolutionMethod,
@@ -107,7 +107,9 @@ export class ClassificationService extends IClassificationService {
         }
       }
     } catch (err: any) {
-      this.logger.warn(`Error querying service checklists for service ${serviceId}: ${err.message}`);
+      this.logger.warn(
+        `Error querying service checklists for service ${serviceId}: ${err.message}`,
+      );
     }
 
     // 2. Fetch requirements configured in Requirement Mappings
@@ -203,6 +205,8 @@ export class ClassificationService extends IClassificationService {
    * Resolves a requirement name or code returned by Bedrock back to its requirement UUID
    * along with the resolution method used.
    */
+
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 23 to the 15 allowed. [+15 locations]
   resolveRequirement(
     returnedName: string,
     nameToIdMap: Map<string, string>,
@@ -216,10 +220,16 @@ export class ClassificationService extends IClassificationService {
 
     // 1. Exact match
     if (nameToIdMap.has(clean)) {
-      return { id: sanitizeGuid(nameToIdMap.get(clean)), method: ClassificationResolutionMethod.EXACT_MATCH };
+      return {
+        id: sanitizeGuid(nameToIdMap.get(clean)),
+        method: ClassificationResolutionMethod.EXACT_MATCH,
+      };
     }
     if (nameToIdMap.has(lower)) {
-      return { id: sanitizeGuid(nameToIdMap.get(lower)), method: ClassificationResolutionMethod.EXACT_MATCH };
+      return {
+        id: sanitizeGuid(nameToIdMap.get(lower)),
+        method: ClassificationResolutionMethod.EXACT_MATCH,
+      };
     }
 
     // 2. Code match
@@ -243,7 +253,10 @@ export class ClassificationService extends IClassificationService {
       (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
     );
     if (bySubstring) {
-      return { id: sanitizeGuid(bySubstring.id), method: ClassificationResolutionMethod.SUBSTRING_MATCH };
+      return {
+        id: sanitizeGuid(bySubstring.id),
+        method: ClassificationResolutionMethod.SUBSTRING_MATCH,
+      };
     }
 
     // 5. Philippine Document Alias / Acronym match (e.g. CTC, DOAS, SPA, TCT, CCT)
@@ -265,7 +278,10 @@ export class ClassificationService extends IClassificationService {
         }
       }
       if (bestCandidate) {
-        return { id: sanitizeGuid(bestCandidate.candidate.id), method: ClassificationResolutionMethod.TOKEN_OVERLAP };
+        return {
+          id: sanitizeGuid(bestCandidate.candidate.id),
+          method: ClassificationResolutionMethod.TOKEN_OVERLAP,
+        };
       }
     }
 
@@ -339,45 +355,48 @@ export class ClassificationService extends IClassificationService {
   private consolidateGroups(
     groups: MultiPageClassificationGroup[],
   ): MultiPageClassificationGroup[] {
-    const consolidatedMap = new Map<string, MultiPageClassificationGroup>();
+    const consolidated: MultiPageClassificationGroup[] = [];
 
     for (const group of groups) {
-      const key = group.requirementId
-        ? `id:${group.requirementId}`
-        : `name:${group.requirementName.toLowerCase().trim()}`;
+      const pages = [...group.pages].sort((a, b) => a - b);
+      const previous = consolidated.at(-1);
+      const sameRequirement =
+        previous &&
+        (previous.requirementId && group.requirementId
+          ? previous.requirementId === group.requirementId
+          : previous.requirementName.toLowerCase().trim() ===
+            group.requirementName.toLowerCase().trim());
+      const previousPage = previous?.pages.at(-1);
+      const isContiguous = previousPage !== undefined && pages[0] === previousPage + 1;
 
-      if (consolidatedMap.has(key)) {
-        const existing = consolidatedMap.get(key)!;
-        // Merge and deduplicate pages
-        const mergedPages = Array.from(new Set([...existing.pages, ...group.pages])).sort(
-          (a, b) => a - b,
-        );
-        existing.pages = mergedPages;
-        existing.confidence = Math.max(existing.confidence, group.confidence);
-        existing.confidenceTier = getConfidenceTier(existing.confidence);
-        if (group.resolutionMethod && !existing.resolutionMethod) {
-          existing.resolutionMethod = group.resolutionMethod;
+      if (previous && sameRequirement && isContiguous) {
+        previous.pages = Array.from(new Set([...previous.pages, ...pages])).sort((a, b) => a - b);
+        previous.confidence = Math.max(previous.confidence, group.confidence);
+        previous.confidenceTier = getConfidenceTier(previous.confidence);
+        if (group.resolutionMethod && !previous.resolutionMethod) {
+          previous.resolutionMethod = group.resolutionMethod;
         }
-        existing.requiresManualReview =
-          existing.confidenceTier === 'LOW' ||
-          Boolean(existing.requiresManualReview) ||
+        previous.requiresManualReview =
+          previous.confidenceTier === 'LOW' ||
+          Boolean(previous.requiresManualReview) ||
           Boolean(group.requiresManualReview);
-      } else {
-        const confidence = group.confidence || 0;
-        const confidenceTier = group.confidenceTier || getConfidenceTier(confidence);
-        consolidatedMap.set(key, {
-          requirementId: group.requirementId,
-          requirementName: group.requirementName,
-          pages: [...group.pages].sort((a, b) => a - b),
-          confidence,
-          confidenceTier,
-          resolutionMethod: group.resolutionMethod,
-          requiresManualReview: group.requiresManualReview ?? (confidenceTier === 'LOW'),
-        });
+        continue;
       }
+
+      const confidence = group.confidence || 0;
+      const confidenceTier = group.confidenceTier || getConfidenceTier(confidence);
+      consolidated.push({
+        requirementId: group.requirementId,
+        requirementName: group.requirementName,
+        pages,
+        confidence,
+        confidenceTier,
+        resolutionMethod: group.resolutionMethod,
+        requiresManualReview: group.requiresManualReview ?? confidenceTier === 'LOW',
+      });
     }
 
-    return Array.from(consolidatedMap.values());
+    return consolidated;
   }
 
   /**
@@ -411,7 +430,11 @@ export class ClassificationService extends IClassificationService {
 
           if (multiPageResults && multiPageResults.length > 0) {
             initialGroups = multiPageResults.map((res) => {
-              const resolution = this.resolveRequirement(res.requirementName, nameToIdMap, candidates);
+              const resolution = this.resolveRequirement(
+                res.requirementName,
+                nameToIdMap,
+                candidates,
+              );
               const confidence = typeof res.confidence === 'number' ? res.confidence : 0.85;
               const confidenceTier = getConfidenceTier(confidence);
               return {
@@ -488,10 +511,11 @@ export class ClassificationService extends IClassificationService {
       const currentReqName = cp.classification?.requirementName || 'Unclassified';
       const currentReqId = cp.classification?.requirementId || null;
       const currentConfidence = cp.classification?.confidence || 0;
-      const confidenceTier = cp.classification?.confidenceTier || getConfidenceTier(currentConfidence);
+      const confidenceTier =
+        cp.classification?.confidenceTier || getConfidenceTier(currentConfidence);
       const resolutionMethod = cp.classification?.resolutionMethod;
       const requiresManualReview =
-        cp.classification?.requiresManualReview ?? (confidenceTier === 'LOW');
+        cp.classification?.requiresManualReview ?? confidenceTier === 'LOW';
       const isContinuation = this.isContinuationPage(cp.text);
 
       if (

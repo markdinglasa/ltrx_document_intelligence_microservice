@@ -10,7 +10,9 @@ import {
 import { AuditTrailService } from '../../../../shared/contracts/audit-trail.service.abstract.js';
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
 import ExtractedFieldEntity from '../../../../shared/infrastructure/database/entities/extracted-field.entity.js';
+import { S3Service } from '../../../../shared/infrastructure/aws/s3.service.js';
 import { ExtractionService } from '../../../extraction/services/extraction.service.js';
+import { RequirementDocumentGuardService } from '../../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../../validation/services/validation.service.js';
 import { ProcessBatchDto } from '../../dtos/process-batch.dto.js';
 import { ProcessReplacementDto } from '../../dtos/process-replacement.dto.js';
@@ -26,6 +28,8 @@ describe('OcrService', () => {
   let mockAuditTrailService: any;
   let mockDocRepo: any;
   let mockExtractedFieldRepo: any;
+  let mockS3Service: any;
+  let mockRequirementDocumentGuardService: any;
 
   beforeEach(async () => {
     mockOcrQueue = {
@@ -34,6 +38,28 @@ describe('OcrService', () => {
 
     mockBatchQueue = {
       add: jest.fn().mockResolvedValue({ id: 'batch-job-1' }),
+    };
+
+    mockS3Service = {
+      downloadFile: jest.fn().mockResolvedValue(Buffer.from('document content')),
+    };
+
+    mockRequirementDocumentGuardService = {
+      hashContent: jest.fn().mockReturnValue('content-hash'),
+      withAssignmentGuard: jest.fn(async (_request, operation) =>
+        operation(
+          {
+            allowed: true,
+            outcome: 'ACCEPT',
+            category: 'REQUIREMENT',
+            requirementId: 'req-1',
+          },
+          { getRepository: jest.fn(() => mockDocRepo) },
+        ).then((result) => ({
+          decision: { allowed: true, outcome: 'ACCEPT', category: 'REQUIREMENT', requirementId: 'req-1' },
+          result,
+        })),
+      ),
     };
 
     mockValidationService = {
@@ -68,6 +94,8 @@ describe('OcrService', () => {
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
         { provide: getQueueToken(OCR_BATCH_QUEUE), useValue: mockBatchQueue },
         { provide: ValidationService, useValue: mockValidationService },
+        { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
+        { provide: S3Service, useValue: mockS3Service },
         { provide: ExtractionService, useValue: mockExtractionService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },

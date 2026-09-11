@@ -16,6 +16,7 @@ import { ClassificationService } from '../../../classification/services/classifi
 import { PdfSplitterService } from '../../../../shared/utils/pdf-splitter.service.js';
 import { DocumentConversionService } from '../../../../shared/utils/document-conversion.service.js';
 import { ValidationService } from '../../../validation/services/validation.service.js';
+import { RequirementDocumentGuardService } from '../../../validation/services/requirement-document-guard.service.js';
 import { OCRFailureReason } from '../../../../shared/common/ocr-enums.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
 
@@ -27,6 +28,7 @@ describe('BatchUploadProcessor', () => {
   let mockPdfSplitterService: any;
   let mockDocumentConversionService: any;
   let mockValidationService: any;
+  let mockRequirementDocumentGuardService: any;
   let mockAuditTrailService: any;
   let mockOcrHistoryRepo: any;
   let mockClassificationAuditService: any;
@@ -74,6 +76,19 @@ describe('BatchUploadProcessor', () => {
 
     mockValidationService = {
       detectUnreadableConditions: jest.fn().mockReturnValue({ isReadable: true }),
+    };
+
+    mockRequirementDocumentGuardService = {
+      hashContent: jest.fn().mockReturnValue('split-hash'),
+      withAssignmentGuard: jest.fn(async (_request, operation) => {
+        const decision = {
+          allowed: true,
+          outcome: 'ACCEPT',
+          category: 'REQUIREMENT',
+          requirementId: 'req-1',
+        };
+        return { decision, result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }) };
+      }),
     };
 
     mockAuditTrailService = { create: jest.fn().mockResolvedValue({ success: true }) };
@@ -126,6 +141,7 @@ describe('BatchUploadProcessor', () => {
         { provide: PdfSplitterService, useValue: mockPdfSplitterService },
         { provide: DocumentConversionService, useValue: mockDocumentConversionService },
         { provide: ValidationService, useValue: mockValidationService },
+        { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
@@ -232,6 +248,28 @@ describe('BatchUploadProcessor', () => {
         if (where.requirementId === 'req-1') return Promise.resolve(1);
         return Promise.resolve(0);
       });
+      mockRequirementDocumentGuardService.withAssignmentGuard.mockImplementation(
+        async (request: { requirementId: string }, operation: (decision: unknown, manager: unknown) => Promise<unknown>) => {
+          const decision = request.requirementId === 'req-1'
+            ? {
+                allowed: false,
+                outcome: 'MAX_FILES_REACHED',
+                category: 'OTHER_FILES',
+                requirementId: null,
+                message: "Max files (1) limit reached for requirement 'Requirement 1'. Placed in Other Files.",
+              }
+            : {
+                allowed: true,
+                outcome: 'ACCEPT',
+                category: 'REQUIREMENT',
+                requirementId: request.requirementId,
+              };
+          return {
+            decision,
+            result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }),
+          };
+        },
+      );
 
       const mockJob = {
         data: {

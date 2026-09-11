@@ -15,9 +15,11 @@ import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import ExtractedFieldEntity from '../../../shared/infrastructure/database/entities/extracted-field.entity.js';
+import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { BatchUploadJobData, OcrJobData } from '../../queue/ocr-queue.constants.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
+import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { ProcessBatchDto } from '../dtos/process-batch.dto.js';
 import { ProcessReplacementDto } from '../dtos/process-replacement.dto.js';
 import { UpdateFieldDto } from '../dtos/update-field.dto.js';
@@ -33,6 +35,8 @@ export class OcrService extends IOcrService {
     @InjectQueue(OCR_BATCH_QUEUE)
     private readonly ocrBatchQueue: Queue<BatchUploadJobData>,
     private readonly validationService: ValidationService,
+    private readonly requirementDocumentGuardService: RequirementDocumentGuardService,
+    private readonly s3Service: S3Service,
     private readonly extractionService: ExtractionService,
     private readonly auditTrailService: AuditTrailService,
     @InjectRepository(DocumentEntity)
@@ -107,6 +111,37 @@ export class OcrService extends IOcrService {
           });
           continue;
         }
+
+        const fileBuffer = await this.s3Service.downloadFile(doc.s3Key);
+        const contentHash = this.requirementDocumentGuardService.hashContent(fileBuffer);
+        const guarded = await this.requirementDocumentGuardService.withAssignmentGuard(
+          {
+            transactionId: dto.transactionId,
+            transactionServiceId: dto.transactionServiceId || null,
+            requirementId: doc.requirementId,
+            documentId: doc.documentId,
+            fileName: doc.fileName,
+            fileSize: doc.fileSize,
+            contentHash,
+            source: 'DIRECT_UPLOAD',
+          },
+          async (decision, manager) => {
+            if (decision.allowed) {
+              await manager.getRepository(DocumentEntity).update(doc.documentId, { contentHash });
+            }
+            return decision;
+          },
+        );
+
+        if (!guarded.decision.allowed) {
+          results.push({
+            documentId: doc.documentId,
+            fileName: doc.fileName,
+            status: 'REJECTED' as const,
+            message: guarded.decision.message,
+          });
+          continue;
+        }
       }
 
       // 3. Queue the successfully validated file for OCR processing
@@ -166,6 +201,7 @@ export class OcrService extends IOcrService {
     await this.documentRepo.update(dto.documentId, {
       ocrProcessed: false,
       ocrProcessFailedReason: null,
+      contentHash: null,
       fileURL: dto.s3Key,
       fileSize: dto.fileSize,
       originalFileName: dto.fileName,

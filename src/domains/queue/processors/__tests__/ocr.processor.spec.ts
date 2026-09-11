@@ -20,6 +20,7 @@ import { ClassificationAuditService } from '../../../classification/services/cla
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { ExtractionService } from '../../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../../validation/services/validation.service.js';
+import { RequirementDocumentGuardService } from '../../../validation/services/requirement-document-guard.service.js';
 import { OcrProcessor } from '../ocr.processor.js';
 
 describe('OcrProcessor', () => {
@@ -37,6 +38,7 @@ describe('OcrProcessor', () => {
   let mockTxRepo: any;
   let mockTxServiceRepo: any;
   let mockNotificationQueue: any;
+  let mockRequirementDocumentGuardService: any;
 
   const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
   const MOCK_TX_ID = '6A528C54-7827-48AC-AD78-5E064BEA959D';
@@ -67,6 +69,19 @@ describe('OcrProcessor', () => {
 
     mockValidationService = {
       detectUnreadableConditions: jest.fn().mockReturnValue({ isReadable: true }),
+    };
+
+    mockRequirementDocumentGuardService = {
+      hashContent: jest.fn().mockReturnValue('content-hash'),
+      withAssignmentGuard: jest.fn(async (_request, operation) => {
+        const decision = {
+          allowed: true,
+          outcome: 'ACCEPT',
+          category: 'REQUIREMENT',
+          requirementId: MOCK_REQ_ID,
+        };
+        return { decision, result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }) };
+      }),
     };
 
     mockClassificationService = {
@@ -127,6 +142,7 @@ describe('OcrProcessor', () => {
         { provide: S3Service, useValue: mockS3Service },
         { provide: TextractService, useValue: mockTextractService },
         { provide: ValidationService, useValue: mockValidationService },
+        { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: ExtractionService, useValue: mockExtractionService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
@@ -278,7 +294,21 @@ describe('OcrProcessor', () => {
       });
 
       // 1 file already exists for this requirement
-      mockDocRepo.count.mockResolvedValueOnce(1);
+      mockRequirementDocumentGuardService.withAssignmentGuard.mockImplementationOnce(
+        async (_request: unknown, operation: (decision: unknown, manager: unknown) => Promise<unknown>) => {
+          const decision = {
+            allowed: false,
+            outcome: 'MAX_FILES_REACHED',
+            category: 'OTHER_FILES',
+            requirementId: null,
+            message: "Requirement 'Transfer Certificate of Title' has reached its maximum allowed file(s) (1).",
+          };
+          return {
+            decision,
+            result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }),
+          };
+        },
+      );
 
       const mockJob = {
         data: {
@@ -295,7 +325,7 @@ describe('OcrProcessor', () => {
 
       expect(result.success).toBe(false);
       expect(result.status).toBe(OCRStatus.PROCESSING_FAILED);
-      expect(result.failureReason).toContain('already reached its maximum allowed file(s)');
+      expect(result.failureReason).toContain('has reached its maximum allowed file(s)');
 
       expect(mockDocRepo.update).toHaveBeenCalledWith(
         MOCK_DOC_ID,
