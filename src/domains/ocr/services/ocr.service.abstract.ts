@@ -48,7 +48,12 @@ export abstract class IOcrService {
   /** Handle re-execution with Overwrite / Keep Existing Values resolution. */
   abstract handleReExecution(
     documentId: string,
-    newExtractedFields: { fieldName: string; value: string | null; confidence: number }[],
+    newExtractedFields: {
+      fieldName: string;
+      value: string | null;
+      confidence: number;
+      placeholder?: string | null;
+    }[],
     overwrite: boolean,
   ): Promise<ExtractedFieldEntity[]>;
 }

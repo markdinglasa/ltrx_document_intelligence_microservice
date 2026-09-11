@@ -65,14 +65,24 @@ describe('ExtractionService', () => {
   describe('extractFields', () => {
     it('should query target field names, resolve isOptional from target requirements and call Bedrock', async () => {
       mockReqMappingRepo.find.mockResolvedValueOnce([
-        { targetFieldName: 'Title No.', targetRequirementId: MOCK_TARGET_REQ_1 },
-        { targetFieldName: "Buyer's Name", targetRequirementId: MOCK_TARGET_REQ_2 },
+        {
+          targetFieldName: 'Title No.',
+          targetRequirementId: MOCK_TARGET_REQ_1,
+          priority: 1,
+          serviceId: MOCK_SERVICE_ID,
+        },
+        {
+          targetFieldName: "Buyer's Name",
+          targetRequirementId: MOCK_TARGET_REQ_2,
+          priority: 1,
+          serviceId: null,
+        },
         { targetFieldName: 'Unit No./PBL', targetRequirementId: MOCK_TARGET_REQ_3 },
       ]);
 
       mockReqRepo.find.mockResolvedValueOnce([
-        { id: MOCK_TARGET_REQ_1, isOptional: false },
-        { id: MOCK_TARGET_REQ_2, isOptional: false },
+        { id: MOCK_TARGET_REQ_1, isOptional: false, placeholder: 'Certificate title number' },
+        { id: MOCK_TARGET_REQ_2, isOptional: false, placeholder: null },
         { id: MOCK_TARGET_REQ_3, isOptional: true },
       ]);
 
@@ -94,12 +104,14 @@ describe('ExtractionService', () => {
         value: 'T-98765',
         confidence: 0.99,
         isOptional: false,
+        placeholder: 'Certificate title number',
       });
       expect(result[2]).toEqual({
         field: 'Unit No./PBL',
         value: null,
         confidence: 0,
         isOptional: true,
+        placeholder: 'Unit No./PBL',
       });
 
       expect(mockBedrockService.extractFields).toHaveBeenCalledWith(expect.any(String), [
@@ -109,12 +121,59 @@ describe('ExtractionService', () => {
       ]);
     });
 
+    it('prefers service-specific highest-priority mapping and falls back to field name placeholder', async () => {
+      mockReqMappingRepo.find.mockResolvedValueOnce([
+        {
+          sourceFieldName: 'Owner Name',
+          targetFieldName: 'Owner Name',
+          targetRequirementId: MOCK_TARGET_REQ_1,
+          priority: 2,
+          serviceId: null,
+        },
+        {
+          sourceFieldName: 'Owner Name',
+          targetFieldName: 'Owner Name',
+          targetRequirementId: MOCK_TARGET_REQ_2,
+          priority: 1,
+          serviceId: MOCK_SERVICE_ID,
+        },
+        {
+          sourceFieldName: 'Owner Name',
+          targetFieldName: 'Owner Name',
+          targetRequirementId: MOCK_TARGET_REQ_3,
+          priority: 5,
+          serviceId: MOCK_SERVICE_ID,
+        },
+      ]);
+      mockReqRepo.find.mockResolvedValueOnce([
+        { id: MOCK_TARGET_REQ_1, isOptional: false, placeholder: 'Global owner' },
+        { id: MOCK_TARGET_REQ_2, isOptional: false, placeholder: 'Service owner' },
+        { id: MOCK_TARGET_REQ_3, isOptional: true, placeholder: '   ' },
+      ]);
+      mockBedrockService.extractFields.mockResolvedValueOnce([
+        { field: 'Owner Name', value: 'Juan Dela Cruz', confidence: 0.9 },
+      ]);
+
+      const result = await service.extractFields('OWNER NAME', MOCK_REQ_DOAS, MOCK_SERVICE_ID);
+
+      expect(result).toEqual([
+        {
+          field: 'Owner Name',
+          value: 'Juan Dela Cruz',
+          confidence: 0.9,
+          isOptional: true,
+          placeholder: 'Owner Name',
+        },
+      ]);
+    });
+
     it('should fall back to default requirement fields when no database mappings are configured', async () => {
       mockReqMappingRepo.find.mockResolvedValueOnce([]);
       mockReqRepo.findOne.mockResolvedValueOnce({
         id: MOCK_REQ_DOAS,
-        code: 'TTR-REQ-001',
+        requirementCode: 'TTR-REQ-001',
         name: 'CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title',
+        placeholder: null,
       });
       mockBedrockService.extractFields.mockResolvedValueOnce([
         { field: 'Title No.', value: '123-45678', confidence: 0.98 },
@@ -132,6 +191,7 @@ describe('ExtractionService', () => {
         field: 'Title No.',
         value: '123-45678',
         confidence: 0.98,
+        placeholder: 'Title No.',
         isOptional: false,
       });
     });
@@ -184,6 +244,7 @@ describe('ExtractionService', () => {
       expect(saved).toHaveLength(1);
       expect(saved[0].field).toBe('Valid Field');
       expect(saved[0].value).toBe('Valid Value');
+      expect(saved[0].placeholder).toBe('Valid Field');
     });
 
     it('should return empty array when documentId is an invalid GUID', async () => {

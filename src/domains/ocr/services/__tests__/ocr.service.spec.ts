@@ -255,6 +255,7 @@ describe('OcrService', () => {
         field: 'Title No.',
         value: 'OLD-123',
         isUserModified: false,
+        placeholder: undefined,
       };
       mockExtractedFieldRepo.findOne.mockResolvedValueOnce(existingField);
 
@@ -270,9 +271,28 @@ describe('OcrService', () => {
       expect(result.success).toBe(true);
       expect(existingField.value).toBe('NEW-456');
       expect(existingField.isUserModified).toBe(true);
+      expect(existingField.placeholder).toBeUndefined();
       expect(mockAuditTrailService.create).toHaveBeenCalledWith(
         expect.objectContaining({
           action: OCRAuditAction.VALUE_UPDATED,
+        }),
+      );
+    });
+
+    it('should set the field name as placeholder when manually creating a field', async () => {
+      mockExtractedFieldRepo.findOne.mockResolvedValueOnce(null);
+
+      await service.updateField({
+        documentId: 'doc-1',
+        fieldName: 'Buyer Name',
+        value: 'Juan Dela Cruz',
+        userId: 'user-1',
+      });
+
+      expect(mockExtractedFieldRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          field: 'Buyer Name',
+          placeholder: 'Buyer Name',
         }),
       );
     });
@@ -312,6 +332,7 @@ describe('OcrService', () => {
         field: 'Title No.',
         value: 'MANUAL-123',
         isUserModified: true,
+        placeholder: 'Existing title number',
         confidence: 0,
       };
       mockExtractionService.getFieldsByDocumentId.mockResolvedValueOnce([existing]);
@@ -323,6 +344,7 @@ describe('OcrService', () => {
       expect(existing.value).toBe('OCR-NEW-999');
       expect(existing.isUserModified).toBe(false);
       expect(existing.confidence).toBe(0.95);
+      expect(existing.placeholder).toBe('Title No.');
     });
   });
 

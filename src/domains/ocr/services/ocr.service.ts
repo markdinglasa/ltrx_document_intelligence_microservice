@@ -306,6 +306,7 @@ export class OcrService extends IOcrService {
         value: dto.value,
         isUserModified: true,
         extractedDate: new Date(),
+        placeholder: dto.fieldName.trim(),
       });
     } else {
       field.value = dto.value;
@@ -359,7 +360,12 @@ export class OcrService extends IOcrService {
    */
   async handleReExecution(
     documentId: string,
-    newExtractedFields: { fieldName: string; value: string | null; confidence: number }[],
+    newExtractedFields: {
+      fieldName: string;
+      value: string | null;
+      confidence: number;
+      placeholder?: string | null;
+    }[],
     overwrite: boolean,
   ): Promise<ExtractedFieldEntity[]> {
     this.logger.log(`Handling re-execution for document ${documentId} (overwrite=${overwrite})`);
@@ -380,6 +386,7 @@ export class OcrService extends IOcrService {
           // Overwrite with newly extracted OCR results (AC 37, 62)
           existing.value = newField.value;
           existing.confidence = newField.confidence;
+          existing.placeholder = newField.placeholder?.trim() || newField.fieldName.trim();
           existing.isUserModified = false;
           fieldsToSave.push(existing);
         }
@@ -391,6 +398,7 @@ export class OcrService extends IOcrService {
           confidence: newField.confidence,
           isUserModified: false,
           extractedDate: new Date(),
+          placeholder: newField.placeholder?.trim() || newField.fieldName.trim(),
         });
         fieldsToSave.push(created);
       }

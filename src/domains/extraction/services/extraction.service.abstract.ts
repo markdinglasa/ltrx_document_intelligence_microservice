@@ -5,6 +5,7 @@ export interface ExtractedFieldItem {
   value: string | null;
   confidence: number;
   isOptional?: boolean;
+  placeholder?: string | null;
 }
 
 export abstract class IExtractionService {

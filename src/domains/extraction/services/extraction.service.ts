@@ -77,14 +77,23 @@ export class ExtractionService extends IExtractionService {
           targetReqMap = new Map(targetReqs.map((r) => [r.id, r]));
         }
 
-        fieldNames = mappings
-          .map((m) => m.sourceFieldName || m.targetFieldName)
-          .filter(Boolean);
+        const selectedMappings = new Map<string, RequirementMappingEntity>();
+        for (const mapping of mappings) {
+          const fieldName = mapping.sourceFieldName || mapping.targetFieldName;
+          if (!fieldName) continue;
 
-        for (const m of mappings) {
-          const name = m.sourceFieldName || m.targetFieldName;
-          if (name) {
-            mappingByFieldName.set(name.toLowerCase().trim(), m);
+          const key = fieldName.toLowerCase().trim();
+          const current = selectedMappings.get(key);
+          if (!current || this.isPreferredMapping(mapping, current, serviceId)) {
+            selectedMappings.set(key, mapping);
+          }
+        }
+
+        for (const mapping of selectedMappings.values()) {
+          const fieldName = mapping.sourceFieldName || mapping.targetFieldName;
+          if (fieldName) {
+            fieldNames.push(fieldName);
+            mappingByFieldName.set(fieldName.toLowerCase().trim(), mapping);
           }
         }
       }
@@ -110,18 +119,43 @@ export class ExtractionService extends IExtractionService {
         const mapping = mappingByFieldName.get(fieldName.toLowerCase());
         const targetReq = mapping ? targetReqMap.get(mapping.targetRequirementId) : undefined;
         const isOptional = targetReq ? targetReq.isOptional : false;
+        const placeholder = targetReq && targetReq.isActive !== false && targetReq.placeholder?.trim()
+          ? targetReq.placeholder.trim()
+          : fieldName;
 
         return {
           field: fieldName,
           value: item.value,
           confidence: item.confidence,
           isOptional,
+          placeholder,
         };
       });
     } catch (error: any) {
       this.logger.error(`Error extracting fields: ${error.message}`, error.stack);
       throw error;
     }
+  }
+
+  private isPreferredMapping(
+    candidate: RequirementMappingEntity,
+    current: RequirementMappingEntity,
+    serviceId?: string | null,
+  ): boolean {
+    const candidateIsServiceSpecific = Boolean(serviceId && candidate.serviceId === serviceId);
+    const currentIsServiceSpecific = Boolean(serviceId && current.serviceId === serviceId);
+
+    if (candidateIsServiceSpecific !== currentIsServiceSpecific) {
+      return candidateIsServiceSpecific;
+    }
+
+    const candidatePriority = Number(candidate.priority || 0);
+    const currentPriority = Number(current.priority || 0);
+    if (candidatePriority !== currentPriority) {
+      return candidatePriority > currentPriority;
+    }
+
+    return String(candidate.id || '').localeCompare(String(current.id || '')) < 0;
   }
 
   private getDefaultFieldsForRequirement(
@@ -281,6 +315,7 @@ export class ExtractionService extends IExtractionService {
           confidence: typeof field.confidence === 'number' ? field.confidence : null,
           isUserModified: false,
           extractedDate: new Date(),
+          placeholder: field.placeholder?.trim() || field.field.trim(),
         });
         return entity;
       });
