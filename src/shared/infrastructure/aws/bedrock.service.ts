@@ -3,6 +3,11 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 import {
+  computeTokenOverlapRatio,
+  matchesDocumentAlias,
+  tokenizeText,
+} from '../../../domains/classification/constants/document-aliases.js';
+import {
   ClassificationContext,
   ClassificationResult,
   FieldExtractionResult,
@@ -10,11 +15,6 @@ import {
   MultiPageGroupResult,
   RequirementCandidate,
 } from './bedrock.service.abstract.js';
-import {
-  computeTokenOverlapRatio,
-  matchesDocumentAlias,
-  tokenizeText,
-} from '../../../domains/classification/constants/document-aliases.js';
 
 export type {
   ClassificationContext,
@@ -188,28 +188,22 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
 
   private normalizeCandidates(
     candidates: (RequirementCandidate | string)[],
-  ): { name: string; code?: string; guideline?: string }[] {
+  ): { name: string; guideline?: string }[] {
     return candidates.map((c) => {
       if (typeof c === 'string') {
         return { name: c.trim() };
       }
       return {
         name: c.name.trim(),
-        code: c.code?.trim(),
         guideline: c.prompt?.trim() || c.description?.trim(),
       };
     });
   }
 
-  private formatCandidateList(
-    candidates: { name: string; code?: string; guideline?: string }[],
-  ): string {
+  private formatCandidateList(candidates: { name: string; guideline?: string }[]): string {
     return candidates
       .map((c, index) => {
         let desc = `${index + 1}. Category: "${c.name}"`;
-        if (c.code) {
-          desc += ` (Code: ${c.code})`;
-        }
         if (c.guideline) {
           desc += `\n   Identification Guidelines & Cues: ${c.guideline}`;
         }
@@ -244,10 +238,10 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
 
     return lines.join('\n') + '\n';
   }
-
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 19 to the 15 allowed. [+11 locations]sonarqube(typescript:S3776)
   private matchCandidateName(
     returnedName: string,
-    candidates: { name: string; code?: string; guideline?: string }[],
+    candidates: { name: string; guideline?: string }[],
   ): string {
     const clean = returnedName.trim();
     const lower = clean.toLowerCase();
@@ -256,11 +250,7 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     const exact = candidates.find((c) => c.name.toLowerCase() === lower);
     if (exact) return exact.name;
 
-    // 2. Code match (e.g. if Bedrock returned the code or "Code: Name")
-    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
-    if (byCode) return byCode.name;
-
-    // 3. Slash-separated component match (e.g., "Transfer Certificate of Title" matches "CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title")
+    // 2. Slash-separated component match
     for (const c of candidates) {
       if (c.name.includes('/')) {
         const parts = c.name.split('/').map((p) => p.trim().toLowerCase());
@@ -270,20 +260,14 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
       }
     }
 
-    // 4. Substring match
-    const bySubstring = candidates.find(
-      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
-    );
-    if (bySubstring) return bySubstring.name;
-
-    // 5. Philippine Document Alias / Acronym match (e.g., "CTC", "DOAS", "SPA", "TCT", "CCT")
+    // 3. Philippine Document Alias / Acronym match
     for (const c of candidates) {
       if (matchesDocumentAlias(clean, c.name)) {
         return c.name;
       }
     }
 
-    // 6. Word Token Overlap Scoring (handles word reordering e.g., "Notarized Deed of Absolute Sale")
+    // 4. Word Token Overlap Scoring (handles safe word reordering)
     const returnedTokens = tokenizeText(clean);
     if (returnedTokens.size > 0) {
       let bestCandidate: { name: string; score: number } | null = null;
@@ -388,15 +372,16 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
  * Handles markdown code fences, balanced brace/bracket tracking (avoiding
  * greedy regex trapping of trailing commentary/braces), and trailing comma cleanup.
  */
+// SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 28 to the 15 allowed. [+20 locations]sonarqube(typescript:S3776)
 export function extractJsonFromText(text: string): any {
-  if (!text || !text.trim()) {
+  if (!text?.trim()) {
     throw new Error('Empty text received from LLM');
   }
 
   let cleaned = text.trim();
 
   // 1. Strip markdown code fences if present (```json ... ``` or ``` ...)
-  const codeBlockMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const codeBlockMatch = new RegExp(/```(?:json)?\s*([\s\S]*?)\s*```/i).exec(cleaned);
   if (codeBlockMatch?.[1]) {
     cleaned = codeBlockMatch[1].trim();
   }
@@ -409,7 +394,6 @@ export function extractJsonFromText(text: string): any {
 
   if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
     startIndex = firstBrace;
-    isObject = true;
   } else if (firstBracket !== -1) {
     startIndex = firstBracket;
     isObject = false;
@@ -438,25 +422,21 @@ export function extractJsonFromText(text: string): any {
       } else if (char === '"') {
         inString = false;
       }
-    } else {
-      if (char === '"') {
-        inString = true;
-      } else if (char === openChar) {
-        depth++;
-      } else if (char === closeChar) {
-        depth--;
-        if (depth === 0) {
-          endIndex = i;
-          break;
-        }
+    } else if (char === '"') {
+      inString = true;
+    } else if (char === openChar) {
+      depth++;
+    } else if (char === closeChar) {
+      depth--;
+      if (depth === 0) {
+        endIndex = i;
+        break;
       }
     }
   }
 
   const jsonCandidate =
-    endIndex !== -1
-      ? cleaned.substring(startIndex, endIndex + 1)
-      : cleaned.substring(startIndex);
+    endIndex !== -1 ? cleaned.substring(startIndex, endIndex + 1) : cleaned.substring(startIndex);
 
   // 4. Try parsing extracted balanced slice
   try {

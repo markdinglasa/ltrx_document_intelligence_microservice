@@ -110,13 +110,11 @@ describe('ClassificationService', () => {
           expect.objectContaining({
             id: MOCK_REQ_ID_1,
             name: 'Deed of Absolute Sale (notarized)',
-            code: 'TTR-REQ-003',
             prompt: 'Custom prompt for Deed of Sale',
           }),
           expect.objectContaining({
             id: MOCK_REQ_ID_2,
             name: 'Transfer Certificate of Title',
-            code: 'TTR-REQ-001',
             prompt: expect.stringContaining('Land Registration Authority'),
           }),
         ]),
@@ -462,6 +460,38 @@ describe('ClassificationService', () => {
       const res = service.resolveRequirement('Random Unrelated Document', nameToIdMap, candidates);
       expect(res.id).toBeNull();
       expect(res.method).toBe('UNRESOLVED');
+    });
+
+    it('should not resolve an internal-looking requirement code', () => {
+      const res = service.resolveRequirement('TTR-REQ-003', nameToIdMap, candidates);
+      expect(res.id).toBeNull();
+      expect(res.method).toBe('UNRESOLVED');
+    });
+
+    it('should resolve punctuation and whitespace variants by normalized name', () => {
+      const res = service.resolveRequirement(
+        '  deed-of-absolute-sale   (NOTARIZED) (CONSULARIZED/APOSTILLED IF EXECUTED ABROAD)  ',
+        nameToIdMap,
+        candidates,
+      );
+      expect(res.id).toBe(doasReqId);
+      expect(res.method).toBe('EXACT_MATCH');
+    });
+
+    it('should treat duplicate normalized names as ambiguous', () => {
+      const duplicateName = 'Transfer Certificate of Title';
+      const duplicateCandidates = [
+        { id: titleReqId, name: duplicateName },
+        { id: doasReqId, name: 'transfer certificate-of-title' },
+      ];
+      const ambiguous = new Set(['transfer certificate of title']);
+      const res = service.resolveRequirement(
+        duplicateName,
+        new Map(),
+        duplicateCandidates,
+        ambiguous,
+      );
+      expect(res).toEqual({ id: null, method: 'UNRESOLVED' });
     });
   });
 });

@@ -281,12 +281,10 @@ describe('BedrockService', () => {
       const candidates = [
         {
           name: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
-          code: 'TTR-REQ-013',
           prompt: 'Government ID of Buyer Juan Dela Cruz',
         },
         {
           name: '2 Valid Government Issued-ID with 3 original specimen signatures of Seller',
-          code: 'TTR-REQ-014',
           prompt: 'Government ID of Seller Maria Santos',
         },
       ];
@@ -314,6 +312,8 @@ describe('BedrockService', () => {
       const parsedBody = JSON.parse(commandArgs.body);
       expect(parsedBody.messages[0].content[0].text).toContain('Buyer / Applicant: Juan Dela Cruz');
       expect(parsedBody.messages[0].content[0].text).toContain('Seller / Vendor: Maria Santos');
+      expect(parsedBody.messages[0].content[0].text).not.toContain('TTR-REQ-013');
+      expect(parsedBody.messages[0].content[0].text).not.toContain('TTR-REQ-014');
     });
   });
 

@@ -10,6 +10,7 @@ import {
   computeTokenOverlapRatio,
   getConfidenceTier,
   matchesDocumentAlias,
+  normalizeRequirementName,
   tokenizeText,
 } from '../constants/document-aliases.js';
 import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
@@ -60,17 +61,34 @@ export class ClassificationService extends IClassificationService {
     candidates: RequirementCandidate[];
     requirementNames: string[];
     nameToIdMap: Map<string, string>;
+    ambiguousRequirementNames: Set<string>;
   }> {
     if (!isValidGuid(serviceId)) {
       return {
         candidates: [],
         requirementNames: [],
         nameToIdMap: new Map(),
+        ambiguousRequirementNames: new Set(),
       };
     }
 
     const nameToIdMap = new Map<string, string>();
+    const ambiguousRequirementNames = new Set<string>();
     const candidateMap = new Map<string, RequirementCandidate>();
+    const registerName = (name: string, id: string) => {
+      const normalized = normalizeRequirementName(name);
+      if (!normalized) return;
+      const existing = nameToIdMap.get(normalized);
+      if (existing && existing !== id) {
+        ambiguousRequirementNames.add(normalized);
+        nameToIdMap.delete(normalized);
+        this.logger.warn(
+          `Ambiguous requirement name in service checklist: "${name}" conflicts with requirement IDs ${existing} and ${id}`,
+        );
+        return;
+      }
+      if (!ambiguousRequirementNames.has(normalized)) nameToIdMap.set(normalized, id);
+    };
 
     // 1. Fetch requirements configured in Service Checklist
     try {
@@ -86,23 +104,17 @@ export class ClassificationService extends IClassificationService {
           if (reqId && !candidateMap.has(reqId)) {
             const prompt =
               req.classificationPrompt ||
-              getDefaultPromptForRequirement(req.requirementCode, req.name);
+              getDefaultPromptForRequirement(req.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
               name: req.name,
-              code: req.requirementCode,
               prompt,
               description: req.description || undefined,
             };
 
             candidateMap.set(reqId, candidate);
-            nameToIdMap.set(req.name, reqId);
-            nameToIdMap.set(req.name.toLowerCase().trim(), reqId);
-            if (req.requirementCode) {
-              nameToIdMap.set(req.requirementCode, reqId);
-              nameToIdMap.set(req.requirementCode.toLowerCase().trim(), reqId);
-            }
+            registerName(req.name, reqId);
           }
         }
       }
@@ -131,23 +143,17 @@ export class ClassificationService extends IClassificationService {
           ) {
             const prompt =
               requirement.classificationPrompt ||
-              getDefaultPromptForRequirement(requirement.requirementCode, requirement.name);
+              getDefaultPromptForRequirement(requirement.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
               name: requirement.name,
-              code: requirement.requirementCode,
               prompt,
               description: requirement.description || undefined,
             };
 
             candidateMap.set(reqId, candidate);
-            nameToIdMap.set(requirement.name, reqId);
-            nameToIdMap.set(requirement.name.toLowerCase().trim(), reqId);
-            if (requirement.requirementCode) {
-              nameToIdMap.set(requirement.requirementCode, reqId);
-              nameToIdMap.set(requirement.requirementCode.toLowerCase().trim(), reqId);
-            }
+            registerName(requirement.name, reqId);
           }
         }
       }
@@ -169,23 +175,17 @@ export class ClassificationService extends IClassificationService {
           if (reqId && !candidateMap.has(reqId)) {
             const prompt =
               req.classificationPrompt ||
-              getDefaultPromptForRequirement(req.requirementCode, req.name);
+              getDefaultPromptForRequirement(req.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
               name: req.name,
-              code: req.requirementCode,
               prompt,
               description: req.description || undefined,
             };
 
             candidateMap.set(reqId, candidate);
-            nameToIdMap.set(req.name, reqId);
-            nameToIdMap.set(req.name.toLowerCase().trim(), reqId);
-            if (req.requirementCode) {
-              nameToIdMap.set(req.requirementCode, reqId);
-              nameToIdMap.set(req.requirementCode.toLowerCase().trim(), reqId);
-            }
+            registerName(req.name, reqId);
           }
         }
       } catch (err: any) {
@@ -198,11 +198,12 @@ export class ClassificationService extends IClassificationService {
       candidates,
       requirementNames: candidates.map((c) => c.name),
       nameToIdMap,
+      ambiguousRequirementNames,
     };
   }
 
   /**
-   * Resolves a requirement name or code returned by Bedrock back to its requirement UUID
+   * Resolves a requirement name returned by Bedrock back to its requirement UUID
    * along with the resolution method used.
    */
 
@@ -211,73 +212,81 @@ export class ClassificationService extends IClassificationService {
     returnedName: string,
     nameToIdMap: Map<string, string>,
     candidates: RequirementCandidate[],
+    ambiguousRequirementNames: Set<string> = new Set(),
   ): { id: string | null; method: ClassificationResolutionMethod } {
     if (!returnedName) {
       return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
     }
     const clean = returnedName.trim();
-    const lower = clean.toLowerCase();
+    const normalized = normalizeRequirementName(clean);
 
     // 1. Exact match
-    if (nameToIdMap.has(clean)) {
+    if (ambiguousRequirementNames.has(normalized)) {
+      this.logger.warn(`Ambiguous classifier requirement name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    }
+    if (nameToIdMap.has(normalized)) {
       return {
-        id: sanitizeGuid(nameToIdMap.get(clean)),
+        id: sanitizeGuid(nameToIdMap.get(normalized)),
         method: ClassificationResolutionMethod.EXACT_MATCH,
       };
     }
-    if (nameToIdMap.has(lower)) {
-      return {
-        id: sanitizeGuid(nameToIdMap.get(lower)),
-        method: ClassificationResolutionMethod.EXACT_MATCH,
-      };
-    }
-
-    // 2. Code match
-    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
-    if (byCode) {
-      return { id: sanitizeGuid(byCode.id), method: ClassificationResolutionMethod.CODE_MATCH };
-    }
-
-    // 3. Slash-separated component match (e.g., "Transfer Certificate of Title" matches "CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title")
-    for (const c of candidates) {
-      if (c.name.includes('/')) {
-        const parts = c.name.split('/').map((p) => p.trim().toLowerCase());
-        if (parts.some((p) => p === lower || lower.includes(p) || p.includes(lower))) {
-          return { id: sanitizeGuid(c.id), method: ClassificationResolutionMethod.SLASH_COMPONENT };
-        }
-      }
-    }
-
-    // 4. Substring match
-    const bySubstring = candidates.find(
-      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
+    const normalizedMapMatches = Array.from(nameToIdMap.entries()).filter(
+      ([name]) => normalizeRequirementName(name) === normalized,
     );
-    if (bySubstring) {
+    const normalizedMapIds = new Set(normalizedMapMatches.map(([, id]) => id));
+    if (normalizedMapIds.size === 1) {
       return {
-        id: sanitizeGuid(bySubstring.id),
-        method: ClassificationResolutionMethod.SUBSTRING_MATCH,
+        id: sanitizeGuid(normalizedMapMatches[0][1]),
+        method: ClassificationResolutionMethod.EXACT_MATCH,
       };
     }
+    if (normalizedMapIds.size > 1) {
+      this.logger.warn(`Ambiguous normalized requirement name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    }
 
-    // 5. Philippine Document Alias / Acronym match (e.g. CTC, DOAS, SPA, TCT, CCT)
-    for (const c of candidates) {
-      if (matchesDocumentAlias(clean, c.name)) {
-        return { id: sanitizeGuid(c.id), method: ClassificationResolutionMethod.ALIAS_MATCH };
-      }
+    // 2. Slash-separated component match
+    const slashMatches = candidates.filter((c) =>
+      c.name
+        .split('/')
+        .some((part) => normalizeRequirementName(part) === normalized),
+    );
+    if (slashMatches.length === 1) {
+      return { id: sanitizeGuid(slashMatches[0].id), method: ClassificationResolutionMethod.SLASH_COMPONENT };
+    }
+    if (slashMatches.length > 1) {
+      this.logger.warn(`Ambiguous slash-component classifier name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    }
+
+    // 3. Explicit document alias/acronym match
+    const aliasMatches = candidates.filter((c) => matchesDocumentAlias(clean, c.name));
+    if (aliasMatches.length === 1) {
+      this.logger.debug(`Alias-based requirement resolution for "${clean}"`);
+      return { id: sanitizeGuid(aliasMatches[0].id), method: ClassificationResolutionMethod.ALIAS_MATCH };
+    }
+    if (aliasMatches.length > 1) {
+      this.logger.warn(`Ambiguous alias classifier name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
     }
 
     // 6. Word Token Overlap Scoring (handles word reordering e.g., "Notarized Deed of Absolute Sale")
     const returnedTokens = tokenizeText(clean);
     if (returnedTokens.size > 0) {
       let bestCandidate: { candidate: RequirementCandidate; score: number } | null = null;
+      let tied = false;
       for (const c of candidates) {
         const candidateTokens = tokenizeText(c.name);
         const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
         if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
           bestCandidate = { candidate: c, score };
+          tied = false;
+        } else if (bestCandidate && score >= 0.5 && score === bestCandidate.score) {
+          tied = true;
         }
       }
-      if (bestCandidate) {
+      if (bestCandidate && !tied) {
         return {
           id: sanitizeGuid(bestCandidate.candidate.id),
           method: ClassificationResolutionMethod.TOKEN_OVERLAP,
@@ -289,7 +298,7 @@ export class ClassificationService extends IClassificationService {
   }
 
   /**
-   * Resolves a requirement name or code returned by Bedrock back to its requirement UUID.
+   * Resolves a requirement name returned by Bedrock back to its requirement UUID.
    */
   resolveRequirementId(
     returnedName: string,
@@ -308,7 +317,7 @@ export class ClassificationService extends IClassificationService {
     context?: ClassificationContext,
   ): Promise<ClassificationResult | null> {
     try {
-      const { candidates, nameToIdMap } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap, ambiguousRequirementNames } = await this.getRequirementContext(serviceId);
 
       if (candidates.length === 0) {
         return null;
@@ -317,7 +326,7 @@ export class ClassificationService extends IClassificationService {
       const result = await this.bedrockService.classifyDocument(ocrText, candidates, context);
 
       if (result?.requirementName) {
-        const resolution = this.resolveRequirement(result.requirementName, nameToIdMap, candidates);
+        const resolution = this.resolveRequirement(result.requirementName, nameToIdMap, candidates, ambiguousRequirementNames);
         const confidence = result.confidence || 0;
         const confidenceTier = getConfidenceTier(confidence);
         const requiresManualReview = confidenceTier === 'LOW';
@@ -415,7 +424,7 @@ export class ClassificationService extends IClassificationService {
         return [];
       }
 
-      const { candidates, nameToIdMap } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap, ambiguousRequirementNames } = await this.getRequirementContext(serviceId);
 
       let initialGroups: MultiPageClassificationGroup[] = [];
 
@@ -434,6 +443,7 @@ export class ClassificationService extends IClassificationService {
                 res.requirementName,
                 nameToIdMap,
                 candidates,
+                ambiguousRequirementNames,
               );
               const confidence = typeof res.confidence === 'number' ? res.confidence : 0.85;
               const confidenceTier = getConfidenceTier(confidence);

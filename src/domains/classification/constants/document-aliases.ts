@@ -9,6 +9,17 @@ export interface DocumentAliasDefinition {
   aliases: string[];
 }
 
+/** Normalizes a configured or model-returned requirement name without using its internal code. */
+export function normalizeRequirementName(value?: string | null): string {
+  return (value || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
 export const PHILIPPINE_DOCUMENT_ALIASES: DocumentAliasDefinition[] = [
   // Titles: CTC, TCT, CCT, OCT
   {

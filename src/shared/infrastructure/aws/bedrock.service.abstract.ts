@@ -17,7 +17,6 @@ export interface FieldExtractionResult {
 
 export interface RequirementCandidate {
   name: string;
-  code?: string;
   prompt?: string;
   description?: string;
 }

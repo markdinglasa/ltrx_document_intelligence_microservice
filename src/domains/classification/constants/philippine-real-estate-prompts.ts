@@ -6,80 +6,9 @@
  */
 
 export interface RequirementPromptGuideline {
-  code?: string;
   namePatterns: RegExp[];
   guideline: string;
 }
-
-export const PHILIPPINE_DOCUMENT_PROMPTS: Record<string, string> = {
-  // Title Documents (CCT, TCT, OCT)
-  'TTR-REQ-001':
-    'Official land or condominium title certificate issued by the Land Registration Authority (LRA) and Registry of Deeds. Contains headers "REPUBLIC OF THE PHILIPPINES", "DEPARTMENT OF JUSTICE", "LAND REGISTRATION AUTHORITY", "REGISTRY OF DEEDS". Includes title number ("CCT No." or "TCT No." or "OCT No."), technical descriptions of lot or condominium unit, boundaries, survey details, registered owner name, and official seal/signature of the Register of Deeds.',
-  TITLE_DOC:
-    'Official land or condominium title certificate issued by the Land Registration Authority (LRA) and Registry of Deeds. Contains headers "REPUBLIC OF THE PHILIPPINES", "DEPARTMENT OF JUSTICE", "LAND REGISTRATION AUTHORITY", "REGISTRY OF DEEDS". Includes title number ("CCT No." or "TCT No." or "OCT No."), technical descriptions of lot or condominium unit, boundaries, survey details, registered owner name, and official seal/signature of the Register of Deeds.',
-
-  // Special Power of Attorney
-  'TTR-REQ-002':
-    'Special Power of Attorney (SPA) legal document appointing LandTrax Tech Solutions or an attorney-in-fact/representative to act on behalf of the principal/owner. Contains "SPECIAL POWER OF ATTORNEY", "KNOW ALL MEN BY THESE PRESENTS", powers granted, principal signature, and notarial jurat/acknowledgment.',
-  SPA:
-    'Special Power of Attorney (SPA) legal document appointing an attorney-in-fact/representative to act on behalf of the principal/owner. Contains "SPECIAL POWER OF ATTORNEY", "KNOW ALL MEN BY THESE PRESENTS", powers granted, principal signature, and notarial jurat/acknowledgment.',
-
-  // Deed of Absolute Sale
-  'TTR-REQ-003':
-    'Deed of Absolute Sale (DOAS) conveying real estate from Vendor/Seller to Vendee/Buyer. Contains "DEED OF ABSOLUTE SALE", names of Vendor and Vendee, technical description of property or title number, purchase price/consideration, signatures of parties and witnesses, and a Notary Public jurat/acknowledgment ("BEFORE ME, a Notary Public...", Doc No., Page No., Book No., Series).',
-  DEED_SALE:
-    'Deed of Absolute Sale (DOAS) conveying real estate from Vendor/Seller to Vendee/Buyer. Contains "DEED OF ABSOLUTE SALE", names of Vendor and Vendee, technical description of property or title number, purchase price/consideration, signatures of parties and witnesses, and a Notary Public jurat/acknowledgment ("BEFORE ME, a Notary Public...", Doc No., Page No., Book No., Series).',
-
-  // Tax Declaration
-  'TTR-REQ-009':
-    'Tax Declaration of Real Property issued by the City or Municipal Assessor Office. Contains "TAX DECLARATION OF REAL PROPERTY", Assessment Roll, Property Index Number (PIN), Assessment Roll Number (ARP), market value, assessed value, assessment level, declared owner name, and Assessor signature.',
-  TAX_DECL:
-    'Tax Declaration of Real Property issued by the City or Municipal Assessor Office. Contains "TAX DECLARATION OF REAL PROPERTY", Assessment Roll, Property Index Number (PIN), Assessment Roll Number (ARP), market value, assessed value, assessment level, declared owner name, and Assessor signature.',
-
-  // TIN Verification Slip - Buyer
-  'TTR-REQ-010':
-    'TIN (Taxpayer Identification Number) Verification Slip or BIR Form 1904/stamp issued by the Bureau of Internal Revenue (BIR) for the BUYER/Purchaser. Contains BIR header, taxpayer name matching buyer, and 9 to 12 digit TIN.',
-
-  // TIN Verification Slip - Seller
-  'TTR-REQ-011':
-    'TIN (Taxpayer Identification Number) Verification Slip or BIR Form 1904/stamp issued by the Bureau of Internal Revenue (BIR) for the SELLER/Vendor. Contains BIR header, taxpayer name matching seller, and 9 to 12 digit TIN.',
-
-  // Real Property Tax Clearance
-  'TTR-REQ-012':
-    'Tax Clearance Certificate issued by the City or Municipal Treasurer certifying that real property taxes on the property have been paid in full. Contains "REAL PROPERTY TAX CLEARANCE" or "CERTIFICATE OF TAX CLEARANCE", Treasurer header, property ARP/PIN, and official seal/signature.',
-
-  // Government ID - Buyer
-  'TTR-REQ-013':
-    'Official government-issued identification card of the BUYER / APPLICANT (such as Philippine Passport, Driver License, UMID, SSS, PhilSys National ID, PRC ID, Postal ID) accompanied by 3 handwritten specimen signatures of the BUYER. Name on ID must match the Buyer/Applicant.',
-
-  // Government ID - Seller
-  'TTR-REQ-014':
-    'Official government-issued identification card of the SELLER / VENDOR (such as Philippine Passport, Driver License, UMID, SSS, PhilSys National ID, PRC ID, Postal ID) accompanied by 3 handwritten specimen signatures of the SELLER. Name on ID must match the Seller/Vendor.',
-
-  // Government ID (General)
-  GOV_ID:
-    'Official government-issued identification card (such as Philippine Passport, Driver License, UMID, SSS, PhilSys National ID, PRC ID, Postal ID) showing photo, full legal name, ID number, and signature.',
-
-  // Real Property Tax Receipts
-  'TTR-REQ-006':
-    'Official Receipts for property tax payments covering 1 whole year to fully settle. Issued by City or Municipal Treasurer.',
-  'TTR-REQ-007':
-    'Transfer Tax Payment / Receipt issued by the City or Municipal Treasurer for transfer tax.',
-  'TTR-REQ-008':
-    'Latest Real Property Tax (RPT) official receipt(s) issued by City or Municipal Treasurer.',
-  'TTR-REQ-015':
-    'Official Receipt (OR) for Real Property Tax payment issued by the Local Government Unit (LGU) City or Municipal Treasurer. Contains "OFFICIAL RECEIPT", "REPUBLIC OF THE PHILIPPINES", payment breakdown for Basic Tax and SEF, and receipt number.',
-  RPT_RECEIPT:
-    'Official Receipt (OR) for Real Property Tax payment issued by the Local Government Unit (LGU) City or Municipal Treasurer.',
-
-  // Corporate Docs
-  CORPORATE_DOCS:
-    'Corporate documentation including SEC Certificate of Registration, Articles of Incorporation, By-Laws, and Secretary Certificate or Board Resolution authorizing the transaction.',
-
-  // eCAR / Electronic Certificate Authorizing Registration
-  ECAR:
-    'Electronic Certificate Authorizing Registration (eCAR) issued by the Bureau of Internal Revenue (BIR) authorizing the Registry of Deeds to transfer title. Contains BIR logo, Barcode, eCAR Number, CAR details, Tax Type (CGT, DST, etc.).',
-};
 
 const NAME_PATTERN_GUIDELINES: RequirementPromptGuideline[] = [
   // Buyer Government ID with specimen signatures
@@ -106,9 +35,9 @@ const NAME_PATTERN_GUIDELINES: RequirementPromptGuideline[] = [
   {
     namePatterns: [
       /condominium\s+certificate\s+of\s+title/i,
-      /cct/i,
+      /\bcct\b/i,
       /transfer\s+certificate\s+of\s+title/i,
-      /tct/i,
+      /\btct\b/i,
       /certificate\s+of\s+title/i,
       /title\s+document/i,
     ],
@@ -119,7 +48,7 @@ const NAME_PATTERN_GUIDELINES: RequirementPromptGuideline[] = [
   {
     namePatterns: [
       /deed\s+of\s+(?:absolute\s+)?sale/i,
-      /doas/i,
+      /\bdoas\b/i,
       /contract\s+to\s+sell/i,
       /sale\s+agreement/i,
     ],
@@ -160,12 +89,39 @@ const NAME_PATTERN_GUIDELINES: RequirementPromptGuideline[] = [
   // TIN Verification Slip
   {
     namePatterns: [
+      /(?:buyer|purchaser).*tin/i,
+      /tin.*(?:buyer|purchaser)/i,
+    ],
+    guideline:
+      'TIN (Taxpayer Identification Number) Verification Slip or BIR Form 1904/stamp issued by the Bureau of Internal Revenue (BIR) for the BUYER/Purchaser. Contains BIR header, taxpayer name matching buyer, and 9 to 12 digit TIN.',
+  },
+  // Seller TIN
+  {
+    namePatterns: [
+      /(?:seller|vendor).*tin/i,
+      /tin.*(?:seller|vendor)/i,
+    ],
+    guideline:
+      'TIN (Taxpayer Identification Number) Verification Slip or BIR Form 1904/stamp issued by the Bureau of Internal Revenue (BIR) for the SELLER/Vendor. Contains BIR header, taxpayer name matching seller, and 9 to 12 digit TIN.',
+  },
+  // TIN verification slip
+  {
+    namePatterns: [
       /tin\s+verification/i,
       /bir\s+(?:form\s+)?1904/i,
       /taxpayer\s+identification/i,
     ],
     guideline:
       'TIN (Taxpayer Identification Number) Verification Slip or BIR Form 1904/stamp issued by the Bureau of Internal Revenue (BIR) showing taxpayer name and 9 to 12 digit TIN.',
+  },
+  // Special Power of Attorney
+  {
+    namePatterns: [
+      /electronic\s+certificate\s+authorizing\s+registration/i,
+      /\becar\b/i,
+    ],
+    guideline:
+      'Electronic Certificate Authorizing Registration (eCAR) issued by the Bureau of Internal Revenue (BIR) authorizing the Registry of Deeds to transfer title. Contains BIR logo, barcode, eCAR number, CAR details, and tax type.',
   },
   // Special Power of Attorney
   {
@@ -203,22 +159,12 @@ const NAME_PATTERN_GUIDELINES: RequirementPromptGuideline[] = [
 
 /**
  * Resolves the most appropriate classification prompt / guideline for a requirement.
- * Priority:
- * 1. Exact requirement code match in PHILIPPINE_DOCUMENT_PROMPTS
- * 2. Regex pattern match on requirement name in NAME_PATTERN_GUIDELINES
- * 3. Default fallback description
+ * Resolve built-in guidance from the configured requirement name only. Internal
+ * requirement codes are deliberately excluded so they cannot influence model behavior.
  */
 export function getDefaultPromptForRequirement(
-  requirementCode?: string | null,
   requirementName?: string | null,
 ): string {
-  if (requirementCode) {
-    const trimmedCode = requirementCode.trim().toUpperCase();
-    if (PHILIPPINE_DOCUMENT_PROMPTS[trimmedCode]) {
-      return PHILIPPINE_DOCUMENT_PROMPTS[trimmedCode];
-    }
-  }
-
   if (requirementName) {
     const trimmedName = requirementName.trim();
     for (const entry of NAME_PATTERN_GUIDELINES) {

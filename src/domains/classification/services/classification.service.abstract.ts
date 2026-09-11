@@ -1,8 +1,6 @@
 export enum ClassificationResolutionMethod {
   EXACT_MATCH = 'EXACT_MATCH',
-  CODE_MATCH = 'CODE_MATCH',
   SLASH_COMPONENT = 'SLASH_COMPONENT',
-  SUBSTRING_MATCH = 'SUBSTRING_MATCH',
   ALIAS_MATCH = 'ALIAS_MATCH',
   TOKEN_OVERLAP = 'TOKEN_OVERLAP',
   UNRESOLVED = 'UNRESOLVED',
@@ -37,7 +35,6 @@ export interface ClassificationContext {
 export interface RequirementCandidate {
   id: string;
   name: string;
-  code?: string;
   prompt?: string;
   description?: string;
 }
@@ -57,4 +54,3 @@ export abstract class IClassificationService {
     context?: ClassificationContext,
   ): Promise<MultiPageClassificationGroup[]>;
 }
-
