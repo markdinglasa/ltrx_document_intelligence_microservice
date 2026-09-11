@@ -79,6 +79,7 @@ export class TextractService extends ITextractService {
   async extractTextFromS3(s3Key: string): Promise<ExtractionResult> {
     const cleanKey = normalizeS3Key(s3Key, this.s3BucketName);
     this.logger.log(`Starting text extraction for S3 key: ${cleanKey}`);
+    let jobId: string | undefined;
     try {
       const startCommand = new StartDocumentTextDetectionCommand({
         DocumentLocation: {
@@ -90,7 +91,7 @@ export class TextractService extends ITextractService {
       });
 
       const startResponse = await this.textractClient.send(startCommand);
-      const jobId = startResponse.JobId;
+      jobId = startResponse.JobId;
 
       if (!jobId) {
         throw new Error('No JobId returned from StartDocumentTextDetection');
@@ -116,7 +117,17 @@ export class TextractService extends ITextractService {
 
       return this._mapBlocksToExtractionResult(allBlocks);
     } catch (error) {
-      this.logger.error(`Error extracting text from S3 key: ${cleanKey}`, error);
+      const metadata = (error as { $metadata?: { requestId?: string } })?.$metadata;
+      this.logger.error(
+        `Textract extraction failed: ${JSON.stringify({
+          s3Key: cleanKey,
+          jobId,
+          requestId: metadata?.requestId,
+          errorName: (error as { name?: string })?.name,
+          message: (error as { message?: string })?.message,
+        })}`,
+        error,
+      );
       throw error;
     }
   }

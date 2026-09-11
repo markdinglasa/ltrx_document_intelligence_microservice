@@ -345,9 +345,14 @@ export class ValidationService extends IValidationService {
       }
 
       if (ext === 'pdf') {
-        const checkLength = Math.min(fileBuffer.length, 4096);
-        const headerSlice = fileBuffer.toString('utf8', 0, checkLength);
-        if (headerSlice.includes('/Encrypt')) {
+        const header = fileBuffer.toString('latin1', 0, Math.min(fileBuffer.length, 5));
+        if (!header.startsWith('%PDF-')) {
+          return { isReadable: false, failureReason: OCRFailureReason.CORRUPTED_FILE };
+        }
+
+        // The encryption dictionary is not guaranteed to occur near the PDF header.
+        // latin1 preserves a one-byte-to-one-character mapping without decoding user data.
+        if (fileBuffer.toString('latin1').includes('/Encrypt')) {
           return { isReadable: false, failureReason: OCRFailureReason.PASSWORD_PROTECTED };
         }
       }

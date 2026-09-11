@@ -3,11 +3,24 @@ import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Job, Queue } from 'bullmq';
+import { randomUUID } from 'node:crypto';
 import { IsNull, Not, Repository } from 'typeorm';
-import { OCR_BATCH_QUEUE, OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
+import {
+  OCR_BATCH_QUEUE,
+  OCR_MODULE_NAME,
+  OCR_PROCESSING_QUEUE,
+  OCRAuditAction,
+  OCRFailureReason,
+  OCRHistoryStatus,
+  OCRStatus,
+} from '../../../shared/common/ocr-enums.js';
+import { AuditTrailStatus } from '../../../shared/common/status.js';
+import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
 import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
+import { getPermanentTextractFailureReason } from '../../../shared/infrastructure/aws/textract-error.util.js';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
+import OCRRequestHistoryEntity from '../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
@@ -18,6 +31,7 @@ import { ClassificationService } from '../../classification/services/classificat
 import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 
 import { DocumentConversionService } from '../../../shared/utils/document-conversion.service.js';
+import { ValidationService } from '../../validation/services/validation.service.js';
 
 @Processor(OCR_BATCH_QUEUE)
 export class BatchUploadProcessor extends WorkerHost {
@@ -29,13 +43,17 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly classificationService: ClassificationService,
     private readonly pdfSplitterService: PdfSplitterService,
     private readonly documentConversionService: DocumentConversionService,
+    private readonly validationService: ValidationService,
     private readonly classificationAuditService: ClassificationAuditService,
+    private readonly auditTrailService: AuditTrailService,
     @InjectQueue(OCR_PROCESSING_QUEUE)
     private readonly ocrProcessingQueue: Queue<OcrJobData>,
     @InjectQueue('notify_single_queue')
     private readonly notificationQueue: Queue,
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
+    @InjectRepository(OCRRequestHistoryEntity)
+    private readonly ocrHistoryRepo: Repository<OCRRequestHistoryEntity>,
     @InjectRepository(RequirementEntity)
     private readonly requirementRepo: Repository<RequirementEntity>,
     @InjectRepository(TransactionEntity)
@@ -82,14 +100,38 @@ export class BatchUploadProcessor extends WorkerHost {
       // 1. Download file from S3
       const rawFileBuffer = await this.s3Service.downloadFile(s3Key);
 
+      const fileExtension = fileName.split('.').pop()?.toLowerCase() || '';
+      const officeExtensions = new Set([
+        'doc',
+        'docx',
+        'xls',
+        'xlsx',
+        'ppt',
+        'pptx',
+        'txt',
+        'csv',
+        'rtf',
+      ]);
+      if (!officeExtensions.has(fileExtension)) {
+        const unreadableCheck = this.validationService.detectUnreadableConditions(
+          rawFileBuffer,
+          fileName,
+          job.data.fileType,
+        );
+        if (!unreadableCheck.isReadable) {
+          const failureReason =
+            unreadableCheck.failureReason || OCRFailureReason.UNSUPPORTED_CONTENT;
+          await this.handleUnreadableBatchDocument(job, failureReason);
+          return { success: false, reason: failureReason };
+        }
+      }
+
       // 2. Convert to PDF if necessary (handles images and office documents)
       let fileBuffer: Buffer;
       try {
         fileBuffer = await this.documentConversionService.convertToPdf(rawFileBuffer, fileName);
         if (fileBuffer !== rawFileBuffer) {
-          this.logger.log(
-            `File '${fileName}' was converted to PDF before processing`,
-          );
+          this.logger.log(`File '${fileName}' was converted to PDF before processing`);
         }
       } catch (conversionError: any) {
         const reason = `File conversion failed for '${fileName}': ${conversionError.message}`;
@@ -114,8 +156,13 @@ export class BatchUploadProcessor extends WorkerHost {
       let ocrResult;
       try {
         ocrResult = await this.textractService.extractTextFromS3(s3Key);
-      } catch {
-        ocrResult = await this.textractService.extractText(fileBuffer);
+      } catch (error: any) {
+        const permanentFailureReason = getPermanentTextractFailureReason(error);
+        if (permanentFailureReason) {
+          await this.handleUnreadableBatchDocument(job, permanentFailureReason);
+          return { success: false, reason: permanentFailureReason };
+        }
+        throw error;
       }
 
       // Group text blocks by page
@@ -181,7 +228,7 @@ export class BatchUploadProcessor extends WorkerHost {
         const validGroupPages = Array.from(
           new Set(
             rawPages
-              .map((p) => (typeof p === 'number' ? p - 1 : NaN))
+              .map((p) => (typeof p === 'number' ? p - 1 : Number.NaN))
               .filter((p) => Number.isInteger(p) && p >= 0 && p < totalPages),
           ),
         ).sort((a, b) => a - b);
@@ -195,7 +242,8 @@ export class BatchUploadProcessor extends WorkerHost {
 
         if (validGroupPages.length < rawPages.length) {
           const invalidPages = rawPages.filter(
-            (p) => typeof p !== 'number' || !Number.isInteger(p) || p - 1 < 0 || p - 1 >= totalPages,
+            (p) =>
+              typeof p !== 'number' || !Number.isInteger(p) || p - 1 < 0 || p - 1 >= totalPages,
           );
           this.logger.warn(
             `Group '${g.requirementName}': Ignored invalid/hallucinated page indices [${invalidPages.join(', ')}]. Kept 0-based pages: [${validGroupPages.join(', ')}].`,
@@ -460,9 +508,13 @@ export class BatchUploadProcessor extends WorkerHost {
         'has no pages',
         'Failed to extract pages',
       ];
-      const isNonRecoverable = nonRecoverablePatterns.some((pattern) =>
-        error.message?.includes(pattern),
-      );
+      const permanentFailureReason = getPermanentTextractFailureReason(error);
+      if (permanentFailureReason) {
+        await this.handleUnreadableBatchDocument(job, permanentFailureReason);
+      }
+      const isNonRecoverable =
+        nonRecoverablePatterns.some((pattern) => error.message?.includes(pattern)) ||
+        Boolean(permanentFailureReason);
 
       // Gracefully persist failure info on the parent document so UI never hangs in "Processing"
       if (job.data.documentId) {
@@ -470,9 +522,7 @@ export class BatchUploadProcessor extends WorkerHost {
           await this.documentRepo.update(job.data.documentId, {
             ocrProcessed: true,
             ocrProcessFailedReason: error.message || 'Batch splitting failed',
-            notes: isNonRecoverable
-              ? `OCR - Failed: ${error.message}`
-              : 'OCR - Failed',
+            notes: isNonRecoverable ? `OCR - Failed: ${error.message}` : 'OCR - Failed',
           });
         } catch (dbErr: any) {
           this.logger.error(`Failed to update parent document failure state: ${dbErr.message}`);
@@ -492,6 +542,73 @@ export class BatchUploadProcessor extends WorkerHost {
 
       // Transient errors: re-throw so BullMQ retries the job
       throw error;
+    }
+  }
+
+  private async handleUnreadableBatchDocument(
+    job: Job<BatchUploadJobData>,
+    failureReason: string,
+  ): Promise<void> {
+    const { documentId, userId, transactionId, fileName, s3Key } = job.data;
+    if (!documentId) return;
+
+    await this.documentRepo.update(documentId, {
+      ocrProcessed: true,
+      ocrText: '',
+      ocrConfidence: 0,
+      ocrProcessFailedReason: failureReason,
+      notes: `OCR - Not Readable: ${failureReason}`,
+      ocrProcessedDate: new Date(),
+    });
+
+    await this.ocrHistoryRepo.save(
+      this.ocrHistoryRepo.create({
+        id: randomUUID().toUpperCase(),
+        documentId,
+        userId,
+        status: OCRHistoryStatus.NOT_READABLE,
+        response: null,
+        payload: JSON.stringify({ fileName, s3Key, failureReason }),
+        errorMessage: failureReason,
+        timestamp: new Date(),
+      }),
+    );
+
+    await this.auditTrailService.create({
+      userId,
+      action: OCRAuditAction.DOCUMENT_NOT_READABLE,
+      entity: OCR_MODULE_NAME,
+      details: JSON.stringify({
+        transactionNumber: transactionId,
+        fileName,
+        failureReason,
+        ocrStatus: OCRStatus.NOT_READABLE,
+      }),
+      result: AuditTrailStatus.FAILED,
+    });
+
+    try {
+      await this.notificationQueue.add('ocr_status_update', {
+        triggerUserId: userId,
+        payload: {
+          userId,
+          type: 'OCR_STATUS_UPDATE',
+          event: 'OCR_STATUS_UPDATE',
+          documentId,
+          fileName,
+          status: 'Error',
+          message:
+            failureReason === OCRFailureReason.PASSWORD_PROTECTED
+              ? 'This PDF is password-protected. Please upload an unlocked PDF.'
+              : `OCR could not read this document: ${failureReason}`,
+          details: failureReason,
+          link: `/transactions/${transactionId}`,
+        },
+      });
+    } catch (notificationError: any) {
+      this.logger.warn(
+        `Failed to notify unreadable batch document ${documentId}: ${notificationError.message}`,
+      );
     }
   }
 }

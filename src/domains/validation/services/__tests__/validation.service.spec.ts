@@ -257,6 +257,26 @@ describe('ValidationService', () => {
       expect(result.failureReason).toBe(OCRFailureReason.PASSWORD_PROTECTED);
     });
 
+    it('should detect encryption markers beyond the first 4 KB', () => {
+      const encryptedPdfBuffer = Buffer.concat([
+        Buffer.from('%PDF-1.7'),
+        Buffer.alloc(5000, 'x'),
+        Buffer.from('/Encrypt 5 0 R'),
+      ]);
+
+      const result = service.detectUnreadableConditions(encryptedPdfBuffer, 'late-encrypted.pdf');
+
+      expect(result.isReadable).toBe(false);
+      expect(result.failureReason).toBe(OCRFailureReason.PASSWORD_PROTECTED);
+    });
+
+    it('should detect a PDF with an invalid header as corrupted', () => {
+      const result = service.detectUnreadableConditions(Buffer.from('not a pdf'), 'corrupt.pdf');
+
+      expect(result.isReadable).toBe(false);
+      expect(result.failureReason).toBe(OCRFailureReason.CORRUPTED_FILE);
+    });
+
     it('should detect unsupported file formats like .zip, .rar, .docx as UNSUPPORTED_CONTENT (AC 3)', () => {
       const zipBuffer = Buffer.from('PK\x03\x04 fake zip content');
       const zipResult = service.detectUnreadableConditions(zipBuffer, 'archive.zip');

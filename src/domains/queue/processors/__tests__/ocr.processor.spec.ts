@@ -393,6 +393,34 @@ describe('OcrProcessor', () => {
       }));
     });
 
+    it('should handle Textract password-protected errors as NOT_READABLE without a synchronous PDF fallback', async () => {
+      const passwordError = new Error('Textract job job-123 failed: PASSWORD_PROTECTED_DOCUMENT');
+      mockTextractService.extractTextFromS3.mockRejectedValueOnce(passwordError);
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/secure.pdf',
+          fileName: 'secure.pdf',
+          requirementId: MOCK_REQ_ID,
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(false);
+      expect(result.status).toBe(OCRStatus.NOT_READABLE);
+      expect(result.failureReason).toBe(OCRFailureReason.PASSWORD_PROTECTED);
+      expect(mockTextractService.extractText).not.toHaveBeenCalled();
+      expect(mockDocRepo.update).toHaveBeenCalledWith(MOCK_DOC_ID, expect.objectContaining({
+        ocrProcessed: true,
+        ocrProcessFailedReason: OCRFailureReason.PASSWORD_PROTECTED,
+      }));
+    });
+
     it('should catch unexpected errors, persist error status on document, and re-throw (AC 27, 28)', async () => {
       mockTextractService.extractTextFromS3.mockRejectedValueOnce(new Error('Textract service down'));
       mockTextractService.extractText.mockRejectedValueOnce(new Error('Textract service down'));

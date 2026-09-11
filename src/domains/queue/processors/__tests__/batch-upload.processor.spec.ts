@@ -3,9 +3,11 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Job } from 'bullmq';
 import { OCR_PROCESSING_QUEUE } from '../../../../shared/common/ocr-enums.js';
+import { AuditTrailService } from '../../../../shared/contracts/audit-trail.service.abstract.js';
 import { S3Service } from '../../../../shared/infrastructure/aws/s3.service.js';
 import { TextractService } from '../../../../shared/infrastructure/aws/textract.service.js';
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
+import OCRRequestHistoryEntity from '../../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionEntity from '../../../../shared/infrastructure/database/entities/transaction.entity.js';
 import TransactionServiceEntity from '../../../../shared/infrastructure/database/entities/transaction-service.entity.js';
@@ -13,6 +15,8 @@ import { ClassificationAuditService } from '../../../classification/services/cla
 import { ClassificationService } from '../../../classification/services/classification.service.js';
 import { PdfSplitterService } from '../../../../shared/utils/pdf-splitter.service.js';
 import { DocumentConversionService } from '../../../../shared/utils/document-conversion.service.js';
+import { ValidationService } from '../../../validation/services/validation.service.js';
+import { OCRFailureReason } from '../../../../shared/common/ocr-enums.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
 
 describe('BatchUploadProcessor', () => {
@@ -22,6 +26,9 @@ describe('BatchUploadProcessor', () => {
   let mockClassificationService: any;
   let mockPdfSplitterService: any;
   let mockDocumentConversionService: any;
+  let mockValidationService: any;
+  let mockAuditTrailService: any;
+  let mockOcrHistoryRepo: any;
   let mockClassificationAuditService: any;
   let mockOcrQueue: any;
   let mockDocRepo: any;
@@ -63,6 +70,16 @@ describe('BatchUploadProcessor', () => {
 
     mockDocumentConversionService = {
       convertToPdf: jest.fn().mockImplementation((buffer: Buffer) => Promise.resolve(buffer)),
+    };
+
+    mockValidationService = {
+      detectUnreadableConditions: jest.fn().mockReturnValue({ isReadable: true }),
+    };
+
+    mockAuditTrailService = { create: jest.fn().mockResolvedValue({ success: true }) };
+    mockOcrHistoryRepo = {
+      create: jest.fn((dto) => dto),
+      save: jest.fn((entity) => Promise.resolve(entity)),
     };
 
     mockOcrQueue = {
@@ -108,10 +125,13 @@ describe('BatchUploadProcessor', () => {
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: PdfSplitterService, useValue: mockPdfSplitterService },
         { provide: DocumentConversionService, useValue: mockDocumentConversionService },
+        { provide: ValidationService, useValue: mockValidationService },
+        { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
         { provide: getQueueToken('notify_single_queue'), useValue: { add: jest.fn() } },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
+        { provide: getRepositoryToken(OCRRequestHistoryEntity), useValue: mockOcrHistoryRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
         { provide: getRepositoryToken(TransactionEntity), useValue: mockTxRepo },
         { provide: getRepositoryToken(TransactionServiceEntity), useValue: mockTxServiceRepo },
@@ -130,6 +150,41 @@ describe('BatchUploadProcessor', () => {
   });
 
   describe('process', () => {
+    it('marks a password-protected composite document unreadable without calling Textract or creating children', async () => {
+      mockValidationService.detectUnreadableConditions.mockReturnValueOnce({
+        isReadable: false,
+        failureReason: OCRFailureReason.PASSWORD_PROTECTED,
+      });
+
+      const mockJob = {
+        id: 'batch-password-job',
+        data: {
+          transactionId: 'tx-100',
+          transactionServiceId: 'tx-srv-100',
+          serviceId: 'srv-1',
+          userId: 'user-1',
+          documentId: 'parent-doc-1',
+          s3Key: 'protected.pdf',
+          fileName: 'protected.pdf',
+          fileSize: 10000,
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result).toEqual({
+        success: false,
+        reason: OCRFailureReason.PASSWORD_PROTECTED,
+      });
+      expect(mockTextractService.extractTextFromS3).not.toHaveBeenCalled();
+      expect(mockDocRepo.update).toHaveBeenCalledWith('parent-doc-1', expect.objectContaining({
+        ocrProcessed: true,
+        ocrProcessFailedReason: OCRFailureReason.PASSWORD_PROTECTED,
+      }));
+      expect(mockOcrQueue.add).not.toHaveBeenCalled();
+    });
+
     it('should split composite PDF into separate documents, format filenames and enqueue each for OCR', async () => {
       const mockJob = {
         data: {

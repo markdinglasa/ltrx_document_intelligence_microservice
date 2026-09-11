@@ -16,6 +16,7 @@ import {
 import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
 import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
+import { getPermanentTextractFailureReason } from '../../../shared/infrastructure/aws/textract-error.util.js';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import OCRRequestHistoryEntity from '../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
@@ -29,6 +30,7 @@ import { ClassificationService } from '../../classification/services/classificat
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
 import { OcrJobData } from '../ocr-queue.constants.js';
+
 @Processor(OCR_PROCESSING_QUEUE)
 export class OcrProcessor extends WorkerHost {
   private readonly logger = new Logger(OcrProcessor.name);
@@ -138,25 +140,16 @@ export class OcrProcessor extends WorkerHost {
       const isPdf = fileName.toLowerCase().endsWith('.pdf');
       try {
         if (isPdf) {
-          try {
-            ocrResult = await this.textractService.extractTextFromS3(s3Key);
-          } catch {
-            ocrResult = await this.textractService.extractText(fileBuffer);
-          }
+          ocrResult = await this.textractService.extractTextFromS3(s3Key);
         } else {
           ocrResult = await this.textractService.extractText(fileBuffer);
         }
       } catch (ocrError: any) {
-        if (
-          ocrError.name === 'UnsupportedDocumentException' ||
-          ocrError.__type === 'UnsupportedDocumentException' ||
-          ocrError.message?.includes('unsupported document format') ||
-          ocrError.name === 'BadDocumentException' ||
-          ocrError.name === 'InvalidParameterException'
-        ) {
-          const failureReason = OCRFailureReason.UNSUPPORTED_CONTENT;
+        const permanentFailureReason = getPermanentTextractFailureReason(ocrError);
+        if (permanentFailureReason) {
+          const failureReason = permanentFailureReason;
           this.logger.warn(
-            `Textract reported unsupported document format for document ${documentId}: ${ocrError.message}`,
+            `Textract reported permanent document failure for document ${documentId}, s3Key=${s3Key}, failureReason=${failureReason}: ${ocrError.message}`,
           );
           await this.handleUnreadableDocument(
             documentId,
@@ -482,7 +475,9 @@ export class OcrProcessor extends WorkerHost {
           },
         });
       } catch (emitErr: any) {
-        this.logger.warn(`Failed to emit per-document OCR_STATUS_UPDATE for ${documentId}: ${emitErr.message}`);
+        this.logger.warn(
+          `Failed to emit per-document OCR_STATUS_UPDATE for ${documentId}: ${emitErr.message}`,
+        );
       }
 
       this.logger.log(`OCR processing completed successfully for documentId=${documentId}`);
@@ -549,7 +544,9 @@ export class OcrProcessor extends WorkerHost {
           },
         });
       } catch (emitErr: any) {
-        this.logger.warn(`Failed to emit per-document OCR_STATUS_UPDATE error for ${documentId}: ${emitErr.message}`);
+        this.logger.warn(
+          `Failed to emit per-document OCR_STATUS_UPDATE error for ${documentId}: ${emitErr.message}`,
+        );
       }
 
       // Re-throw so BullMQ can handle retry/DLQ if configured, but document is preserved
@@ -564,7 +561,7 @@ export class OcrProcessor extends WorkerHost {
   private async checkAndEmitParentCompletion(
     parentDocumentId: string,
     userId: string,
-    transactionId: string
+    transactionId: string,
   ): Promise<void> {
     try {
       const pendingSiblingsCount = await this.documentRepo.count({
@@ -572,8 +569,10 @@ export class OcrProcessor extends WorkerHost {
       });
 
       if (pendingSiblingsCount === 0) {
-        this.logger.log(`All child documents for parent ${parentDocumentId} are processed. Emitting Completion event.`);
-        
+        this.logger.log(
+          `All child documents for parent ${parentDocumentId} are processed. Emitting Completion event.`,
+        );
+
         await this.documentRepo.update(parentDocumentId, {
           ocrProcessed: true,
           ocrProcessedDate: new Date(),
@@ -587,12 +586,15 @@ export class OcrProcessor extends WorkerHost {
             type: 'OCR_STATUS_UPDATE',
             documentId: parentDocumentId,
             status: 'Completed',
-            message: 'All documentary requirements have been successfully classified and extracted.',
+            message:
+              'All documentary requirements have been successfully classified and extracted.',
           },
         });
       }
     } catch (err: any) {
-      this.logger.error(`Error checking parent document completion for ${parentDocumentId}: ${err.message}`);
+      this.logger.error(
+        `Error checking parent document completion for ${parentDocumentId}: ${err.message}`,
+      );
     }
   }
 
