@@ -24,7 +24,7 @@ import {
 } from './classification.service.abstract.js';
 
 export const CONTINUATION_PATTERNS = [
-  /acknowledg[e]?ment/i,
+  /acknowledg[e]?ment/i, // SONARQUBE ISSUE: Replace this character class by the character itself.sonarqube(typescript:S6397
   /in\s+witness\s+whereof/i,
   /before\s+me,?\s+a\s+notary\s+public/i,
   /page\s+\d+\s+of\s+\d+/i,
@@ -57,6 +57,8 @@ export class ClassificationService extends IClassificationService {
    * 2. RequirementMappingEntity for serviceId (cross-requirement mappings)
    * 3. Fallback: all active DOCUMENT requirements in the database
    */
+
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 30 to the 15 allowed. [+20 locations]sonarqube(typescript:S3776)
   private async getRequirementContext(serviceId: string): Promise<{
     candidates: RequirementCandidate[];
     requirementNames: string[];
@@ -102,9 +104,7 @@ export class ClassificationService extends IClassificationService {
         if (req && (!req.type || req.type === 'DOCUMENT') && req.isActive) {
           const reqId = sanitizeGuid(req.id);
           if (reqId && !candidateMap.has(reqId)) {
-            const prompt =
-              req.classificationPrompt ||
-              getDefaultPromptForRequirement(req.name);
+            const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
@@ -142,8 +142,7 @@ export class ClassificationService extends IClassificationService {
             requirement.isActive
           ) {
             const prompt =
-              requirement.classificationPrompt ||
-              getDefaultPromptForRequirement(requirement.name);
+              requirement.classificationPrompt || getDefaultPromptForRequirement(requirement.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
@@ -173,9 +172,7 @@ export class ClassificationService extends IClassificationService {
         for (const req of allDocRequirements || []) {
           const reqId = sanitizeGuid(req.id);
           if (reqId && !candidateMap.has(reqId)) {
-            const prompt =
-              req.classificationPrompt ||
-              getDefaultPromptForRequirement(req.name);
+            const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
@@ -248,12 +245,13 @@ export class ClassificationService extends IClassificationService {
 
     // 2. Slash-separated component match
     const slashMatches = candidates.filter((c) =>
-      c.name
-        .split('/')
-        .some((part) => normalizeRequirementName(part) === normalized),
+      c.name.split('/').some((part) => normalizeRequirementName(part) === normalized),
     );
     if (slashMatches.length === 1) {
-      return { id: sanitizeGuid(slashMatches[0].id), method: ClassificationResolutionMethod.SLASH_COMPONENT };
+      return {
+        id: sanitizeGuid(slashMatches[0].id),
+        method: ClassificationResolutionMethod.SLASH_COMPONENT,
+      };
     }
     if (slashMatches.length > 1) {
       this.logger.warn(`Ambiguous slash-component classifier name: "${clean}"`);
@@ -264,7 +262,10 @@ export class ClassificationService extends IClassificationService {
     const aliasMatches = candidates.filter((c) => matchesDocumentAlias(clean, c.name));
     if (aliasMatches.length === 1) {
       this.logger.debug(`Alias-based requirement resolution for "${clean}"`);
-      return { id: sanitizeGuid(aliasMatches[0].id), method: ClassificationResolutionMethod.ALIAS_MATCH };
+      return {
+        id: sanitizeGuid(aliasMatches[0].id),
+        method: ClassificationResolutionMethod.ALIAS_MATCH,
+      };
     }
     if (aliasMatches.length > 1) {
       this.logger.warn(`Ambiguous alias classifier name: "${clean}"`);
@@ -317,7 +318,8 @@ export class ClassificationService extends IClassificationService {
     context?: ClassificationContext,
   ): Promise<ClassificationResult | null> {
     try {
-      const { candidates, nameToIdMap, ambiguousRequirementNames } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap, ambiguousRequirementNames } =
+        await this.getRequirementContext(serviceId);
 
       if (candidates.length === 0) {
         return null;
@@ -326,7 +328,12 @@ export class ClassificationService extends IClassificationService {
       const result = await this.bedrockService.classifyDocument(ocrText, candidates, context);
 
       if (result?.requirementName) {
-        const resolution = this.resolveRequirement(result.requirementName, nameToIdMap, candidates, ambiguousRequirementNames);
+        const resolution = this.resolveRequirement(
+          result.requirementName,
+          nameToIdMap,
+          candidates,
+          ambiguousRequirementNames,
+        );
         const confidence = result.confidence || 0;
         const confidenceTier = getConfidenceTier(confidence);
         const requiresManualReview = confidenceTier === 'LOW';
@@ -424,7 +431,8 @@ export class ClassificationService extends IClassificationService {
         return [];
       }
 
-      const { candidates, nameToIdMap, ambiguousRequirementNames } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap, ambiguousRequirementNames } =
+        await this.getRequirementContext(serviceId);
 
       let initialGroups: MultiPageClassificationGroup[] = [];
 

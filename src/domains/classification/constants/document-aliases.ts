@@ -14,7 +14,7 @@ export function normalizeRequirementName(value?: string | null): string {
   return (value || '')
     .normalize('NFKC')
     .toLowerCase()
-    .replace(/&/g, ' and ')
+    .replaceAll('&', ' and ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
     .replace(/\s+/g, ' ');
@@ -68,14 +68,7 @@ export const PHILIPPINE_DOCUMENT_ALIASES: DocumentAliasDefinition[] = [
   // Real Property Tax / RPT / Tax Declaration
   {
     canonicalPattern: /tax\s+declaration/i,
-    aliases: [
-      'tax dec',
-      'td',
-      'arp',
-      'pin',
-      'declaration of real property',
-      'rpt declaration',
-    ],
+    aliases: ['tax dec', 'td', 'arp', 'pin', 'declaration of real property', 'rpt declaration'],
   },
   // Real Property Tax Clearance
   {
@@ -90,53 +83,29 @@ export const PHILIPPINE_DOCUMENT_ALIASES: DocumentAliasDefinition[] = [
   // Real Property Tax Receipts / OR
   {
     canonicalPattern: /official\s+receipt.*(?:rpt|tax)|real\s+property\s+tax\s+receipt/i,
-    aliases: [
-      'rpt receipt',
-      'rpt or',
-      'tax or',
-      'property tax receipt',
-      'tax payment receipt',
-    ],
+    aliases: ['rpt receipt', 'rpt or', 'tax or', 'property tax receipt', 'tax payment receipt'],
   },
   // Transfer Tax Receipt
   {
     canonicalPattern: /transfer\s+tax/i,
-    aliases: [
-      'transfer tax receipt',
-      'transfer tax or',
-      'transfer fee receipt',
-    ],
+    aliases: ['transfer tax receipt', 'transfer tax or', 'transfer fee receipt'],
   },
   // TIN Verification
   {
     canonicalPattern: /tin\s+verification/i,
-    aliases: [
-      'tin slip',
-      'tin form',
-      'bir form 1904',
-      'bir 1904',
-      'taxpayer id verification',
-    ],
+    aliases: ['tin slip', 'tin form', 'bir form 1904', 'bir 1904', 'taxpayer id verification'],
   },
   // Electronic Certificate Authorizing Registration
   {
     canonicalPattern: /certificate\s+authorizing\s+registration|ecar/i,
-    aliases: [
-      'ecar',
-      'car',
-      'bir car',
-      'bir ecar',
-    ],
+    aliases: ['ecar', 'car', 'bir car', 'bir ecar'],
   },
 ];
 
 /**
  * Checks if a given text contains or matches an alias for a canonical pattern.
  */
-export function matchesDocumentAlias(
-  returnedText: string,
-  candidateName: string,
-): boolean {
+export function matchesDocumentAlias(returnedText: string, candidateName: string): boolean {
   if (!returnedText || !candidateName) return false;
   const lowerReturned = returnedText.toLowerCase().trim();
   const lowerCandidate = candidateName.toLowerCase().trim();
@@ -218,6 +187,6 @@ export type ConfidenceTier = 'HIGH' | 'MEDIUM' | 'LOW';
  */
 export function getConfidenceTier(confidence: number): ConfidenceTier {
   if (confidence >= 0.85) return 'HIGH';
-  if (confidence >= 0.60) return 'MEDIUM';
+  if (confidence >= 0.6) return 'MEDIUM';
   return 'LOW';
 }
