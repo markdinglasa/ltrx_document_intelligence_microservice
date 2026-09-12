@@ -195,6 +195,8 @@ describe('OcrProcessor', () => {
       }));
       expect(mockAuditTrailService.create).toHaveBeenCalledWith(expect.objectContaining({
         action: OCRAuditAction.EXTRACTION_COMPLETED,
+        details:
+          'Document "title.pdf" was processed successfully for transaction TXN-100 with a requirement of "Transfer Certificate of Title". 1 field was extracted.',
       }));
     });
 
@@ -391,6 +393,7 @@ describe('OcrProcessor', () => {
       // Verify Audit Trail entry (AC 66-69)
       expect(mockAuditTrailService.create).toHaveBeenCalledWith(expect.objectContaining({
         action: OCRAuditAction.DOCUMENT_NOT_READABLE,
+        details: expect.stringContaining('transaction TXN-100'),
       }));
     });
 

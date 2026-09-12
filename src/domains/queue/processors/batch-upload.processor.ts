@@ -5,6 +5,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Job, Queue } from 'bullmq';
 import { randomUUID } from 'node:crypto';
 import { IsNull, Repository } from 'typeorm';
+import { formatOcrUnreadableAuditMessage } from '../../../shared/common/audit-message.util.js';
 import {
   OCR_BATCH_QUEUE,
   OCR_MODULE_NAME,
@@ -12,7 +13,6 @@ import {
   OCRAuditAction,
   OCRFailureReason,
   OCRHistoryStatus,
-  OCRStatus,
 } from '../../../shared/common/ocr-enums.js';
 import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
@@ -31,8 +31,8 @@ import { ClassificationService } from '../../classification/services/classificat
 import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 
 import { DocumentConversionService } from '../../../shared/utils/document-conversion.service.js';
-import { ValidationService } from '../../validation/services/validation.service.js';
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
+import { ValidationService } from '../../validation/services/validation.service.js';
 
 @Processor(OCR_BATCH_QUEUE)
 export class BatchUploadProcessor extends WorkerHost {
@@ -448,9 +448,9 @@ export class BatchUploadProcessor extends WorkerHost {
                 rerouteReason = decision.message || 'Requirement assignment rejected.';
                 notes = rerouteReason;
               }
-              return manager.getRepository(DocumentEntity).save(
-                createDocument(manager.getRepository(DocumentEntity)),
-              );
+              return manager
+                .getRepository(DocumentEntity)
+                .save(createDocument(manager.getRepository(DocumentEntity)));
             },
           );
           savedDoc = guarded.result;
@@ -597,11 +597,19 @@ export class BatchUploadProcessor extends WorkerHost {
       userId,
       action: OCRAuditAction.DOCUMENT_NOT_READABLE,
       entity: OCR_MODULE_NAME,
-      details: JSON.stringify({
-        transactionNumber: transactionId,
+      details: formatOcrUnreadableAuditMessage({
+        transactionNumber:
+          (transactionId &&
+            (
+              await this.transactionRepo.findOne({
+                where: { id: transactionId, deletedDate: IsNull() },
+              })
+            )?.transactionNumber) ||
+          transactionId ||
+          'Unknown transaction',
+        requirementName: 'uploaded document',
         fileName,
         failureReason,
-        ocrStatus: OCRStatus.NOT_READABLE,
       }),
       result: AuditTrailStatus.FAILED,
     });

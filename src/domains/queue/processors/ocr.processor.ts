@@ -6,6 +6,11 @@ import { Job, Queue } from 'bullmq';
 import { randomUUID } from 'node:crypto';
 import { IsNull, Repository } from 'typeorm';
 import {
+  formatOcrFailureAuditMessage,
+  formatOcrSuccessAuditMessage,
+  formatOcrUnreadableAuditMessage,
+} from '../../../shared/common/audit-message.util.js';
+import {
   OCR_MODULE_NAME,
   OCR_PROCESSING_QUEUE,
   OCRAuditAction,
@@ -28,8 +33,8 @@ import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
-import { ValidationService } from '../../validation/services/validation.service.js';
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
+import { ValidationService } from '../../validation/services/validation.service.js';
 import { OcrJobData } from '../ocr-queue.constants.js';
 
 @Processor(OCR_PROCESSING_QUEUE)
@@ -91,6 +96,14 @@ export class OcrProcessor extends WorkerHost {
         resolvedServiceId = ts.serviceId;
       }
     }
+
+    const transaction = transactionId
+      ? await this.transactionRepo.findOne({
+          where: { id: transactionId, deletedDate: IsNull() },
+        })
+      : null;
+    const transactionNumber =
+      transaction?.transactionNumber || transactionId || 'Unknown transaction';
 
     this.logger.log(`Starting OCR processing for documentId=${documentId}, file=${fileName}`);
 
@@ -241,6 +254,7 @@ export class OcrProcessor extends WorkerHost {
       // 4b. Centralized duplicate and maxFiles guard.
       if (activeRequirementId && isValidGuid(activeRequirementId)) {
         const contentHash = this.requirementDocumentGuardService.hashContent(fileBuffer);
+        const replacement = job.data.isReplacement ? 'OCR_RECLASSIFICATION' : 'DIRECT_UPLOAD';
         const guarded = await this.requirementDocumentGuardService.withAssignmentGuard(
           {
             transactionId,
@@ -250,11 +264,7 @@ export class OcrProcessor extends WorkerHost {
             fileName,
             fileSize: Number(job.data.fileSize || fileBuffer.length),
             contentHash,
-            source: job.data.parentDocumentId
-              ? 'COMPOSITE_UPLOAD'
-              : job.data.isReplacement
-                ? 'OCR_RECLASSIFICATION'
-                : 'DIRECT_UPLOAD',
+            source: job.data.parentDocumentId ? 'COMPOSITE_UPLOAD' : replacement,
           },
           async (decision, manager) => {
             const documentRepository = manager.getRepository(DocumentEntity);
@@ -461,11 +471,10 @@ export class OcrProcessor extends WorkerHost {
         userId,
         action: OCRAuditAction.EXTRACTION_COMPLETED,
         entity: OCR_MODULE_NAME,
-        details: JSON.stringify({
-          transactionId,
+        details: formatOcrSuccessAuditMessage({
+          transactionNumber,
           requirementName,
           fileName: finalFileName,
-          ocrStatus: OCRStatus.SUCCESS,
           fieldsExtracted: extractedFields.length,
         }),
         result: AuditTrailStatus.SUCCESS,
@@ -528,13 +537,12 @@ export class OcrProcessor extends WorkerHost {
       // Record Audit Trail
       await this.auditTrailService.create({
         userId,
-        action: OCRAuditAction.EXTRACTION_COMPLETED,
+        action: OCRAuditAction.PROCESSING_FAILED,
         entity: OCR_MODULE_NAME,
-        details: JSON.stringify({
-          transactionId,
+        details: formatOcrFailureAuditMessage({
+          transactionNumber,
           requirementName,
           fileName,
-          ocrStatus: OCRStatus.PROCESSING_FAILED,
           failureReason: error.message,
         }),
         result: AuditTrailStatus.ERROR,
@@ -658,12 +666,19 @@ export class OcrProcessor extends WorkerHost {
       userId,
       action: OCRAuditAction.DOCUMENT_NOT_READABLE,
       entity: OCR_MODULE_NAME,
-      details: JSON.stringify({
-        transactionNumber: transactionId,
+      details: formatOcrUnreadableAuditMessage({
+        transactionNumber:
+          (transactionId &&
+            (
+              await this.transactionRepo.findOne({
+                where: { id: transactionId, deletedDate: IsNull() },
+              })
+            )?.transactionNumber) ||
+          transactionId ||
+          'Unknown transaction',
         requirementName,
         fileName,
         failureReason,
-        ocrStatus: OCRStatus.NOT_READABLE,
       }),
       result: AuditTrailStatus.FAILED,
     });

@@ -24,6 +24,7 @@ export enum OCRHistoryStatus {
 /** Audit Trail action values for OCR operations. */
 export enum OCRAuditAction {
   EXTRACTION_COMPLETED = 'OCR Extraction Completed',
+  PROCESSING_FAILED = 'OCR Processing Failed',
   UPLOAD_PROCESSED = 'OCR Upload Processed',
   VALUE_UPDATED = 'OCR Value Updated',
   DOCUMENT_NOT_READABLE = 'OCR Document Not Readable',
