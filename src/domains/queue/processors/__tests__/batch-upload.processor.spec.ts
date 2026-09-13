@@ -20,6 +20,7 @@ import { RequirementDocumentGuardService } from '../../../validation/services/re
 import { OCRFailureReason } from '../../../../shared/common/ocr-enums.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
 import { DocumentRoutingNotificationService } from '../../services/document-routing-notification.service.js';
+import { ParentOcrCompletionService } from '../../services/parent-ocr-completion.service.js';
 
 describe('BatchUploadProcessor', () => {
   let processor: BatchUploadProcessor;
@@ -40,6 +41,7 @@ describe('BatchUploadProcessor', () => {
   let mockTxServiceRepo: any;
   let mockDocumentRoutingNotificationService: any;
   let mockNotificationQueue: any;
+  let mockParentOcrCompletionService: any;
 
   beforeEach(async () => {
     mockS3Service = {
@@ -90,7 +92,10 @@ describe('BatchUploadProcessor', () => {
           category: 'REQUIREMENT',
           requirementId: 'req-1',
         };
-        return { decision, result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }) };
+        return {
+          decision,
+          result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }),
+        };
       }),
     };
 
@@ -104,6 +109,9 @@ describe('BatchUploadProcessor', () => {
       add: jest.fn().mockResolvedValue({ id: 'job-1' }),
     };
     mockDocumentRoutingNotificationService = { publish: jest.fn().mockResolvedValue(undefined) };
+    mockParentOcrCompletionService = {
+      completeParentIfReady: jest.fn().mockResolvedValue({ state: 'PENDING', childCount: 1 }),
+    };
     mockNotificationQueue = { add: jest.fn().mockResolvedValue({ id: 'notification-1' }) };
 
     mockDocRepo = {
@@ -149,7 +157,11 @@ describe('BatchUploadProcessor', () => {
         { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
-        { provide: DocumentRoutingNotificationService, useValue: mockDocumentRoutingNotificationService },
+        {
+          provide: DocumentRoutingNotificationService,
+          useValue: mockDocumentRoutingNotificationService,
+        },
+        { provide: ParentOcrCompletionService, useValue: mockParentOcrCompletionService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
         { provide: getQueueToken('notify_single_queue'), useValue: mockNotificationQueue },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
@@ -200,11 +212,76 @@ describe('BatchUploadProcessor', () => {
         reason: OCRFailureReason.PASSWORD_PROTECTED,
       });
       expect(mockTextractService.extractTextFromS3).not.toHaveBeenCalled();
-      expect(mockDocRepo.update).toHaveBeenCalledWith('parent-doc-1', expect.objectContaining({
-        ocrProcessed: true,
-        ocrProcessFailedReason: OCRFailureReason.PASSWORD_PROTECTED,
-      }));
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        'parent-doc-1',
+        expect.objectContaining({
+          ocrProcessed: true,
+          ocrProcessFailedReason: OCRFailureReason.PASSWORD_PROTECTED,
+        }),
+      );
       expect(mockOcrQueue.add).not.toHaveBeenCalled();
+    });
+
+    it('marks an empty Textract result unreadable before classification', async () => {
+      mockTextractService.extractTextFromS3.mockResolvedValueOnce({
+        text: '   ',
+        confidence: 0,
+        blocks: [],
+      });
+      const mockJob = {
+        data: {
+          transactionId: 'tx-100',
+          userId: 'user-1',
+          documentId: 'parent-empty-doc',
+          s3Key: 'blank.pdf',
+          fileName: 'blank.pdf',
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      await expect(processor.process(mockJob)).resolves.toEqual({
+        success: false,
+        reason: OCRFailureReason.TEXT_EXTRACTION_FAILED,
+      });
+      expect(mockClassificationService.classifyMultiPageDocument).not.toHaveBeenCalled();
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        'parent-empty-doc',
+        expect.objectContaining({
+          ocrProcessed: true,
+          ocrProcessFailedReason: OCRFailureReason.TEXT_EXTRACTION_FAILED,
+        }),
+      );
+    });
+
+    it('marks a low-confidence composite unreadable before classification', async () => {
+      mockTextractService.extractTextFromS3.mockResolvedValueOnce({
+        text: 'barely readable text',
+        confidence: 10,
+        blocks: [{ text: 'barely readable text', confidence: 10, pageNumber: 1 }],
+      });
+      const mockJob = {
+        data: {
+          transactionId: 'tx-100',
+          userId: 'user-1',
+          documentId: 'parent-blurred-doc',
+          s3Key: 'blurred.pdf',
+          fileName: 'blurred.pdf',
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      await expect(processor.process(mockJob)).resolves.toEqual({
+        success: false,
+        reason: OCRFailureReason.UNREADABLE_SCAN,
+      });
+      expect(mockClassificationService.classifyMultiPageDocument).not.toHaveBeenCalled();
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        'parent-blurred-doc',
+        expect.objectContaining({
+          ocrProcessed: true,
+          ocrProcessFailedReason: OCRFailureReason.UNREADABLE_SCAN,
+        }),
+      );
     });
 
     it('should split composite PDF into separate documents, format filenames and enqueue each for OCR', async () => {
@@ -238,6 +315,41 @@ describe('BatchUploadProcessor', () => {
       expect(mockS3Service.uploadFile).toHaveBeenCalledTimes(2);
       expect(mockDocRepo.save).toHaveBeenCalledTimes(2);
       expect(mockOcrQueue.add).toHaveBeenCalledTimes(2);
+    });
+
+    it('finalizes a parent warning once when every composite child is routed to Other Files', async () => {
+      mockClassificationService.classifyMultiPageDocument.mockResolvedValueOnce([
+        {
+          requirementId: null,
+          requirementName: 'Other Unclassified Pages',
+          pages: [1, 2],
+          confidence: 0,
+        },
+      ]);
+      mockPdfSplitterService.splitByPages.mockResolvedValueOnce([
+        { label: 'Other Unclassified Pages', buffer: Buffer.from('other-pages') },
+      ]);
+
+      const mockJob = {
+        data: {
+          documentId: 'parent-other-files',
+          transactionId: 'tx-100',
+          transactionServiceId: 'tx-srv-100',
+          userId: 'user-1',
+          s3Key: 'composite.pdf',
+          fileName: 'composite.pdf',
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      await processor.process(mockJob);
+
+      expect(mockDocumentRoutingNotificationService.publish).not.toHaveBeenCalled();
+      expect(mockParentOcrCompletionService.completeParentIfReady).toHaveBeenCalledWith({
+        parentDocumentId: 'parent-other-files',
+        transactionId: 'tx-100',
+        userId: 'user-1',
+      });
     });
 
     it('finalizes INVALID_DOCUMENT_TYPE as unsupported content without retrying', async () => {
@@ -311,21 +423,26 @@ describe('BatchUploadProcessor', () => {
         return Promise.resolve(0);
       });
       mockRequirementDocumentGuardService.withAssignmentGuard.mockImplementation(
-        async (request: { requirementId: string }, operation: (decision: unknown, manager: unknown) => Promise<unknown>) => {
-          const decision = request.requirementId === 'req-1'
-            ? {
-                allowed: false,
-                outcome: 'MAX_FILES_REACHED',
-                category: 'OTHER_FILES',
-                requirementId: null,
-                message: "Max files (1) limit reached for requirement 'Requirement 1'. Placed in Other Files.",
-              }
-            : {
-                allowed: true,
-                outcome: 'ACCEPT',
-                category: 'REQUIREMENT',
-                requirementId: request.requirementId,
-              };
+        async (
+          request: { requirementId: string },
+          operation: (decision: unknown, manager: unknown) => Promise<unknown>,
+        ) => {
+          const decision =
+            request.requirementId === 'req-1'
+              ? {
+                  allowed: false,
+                  outcome: 'MAX_FILES_REACHED',
+                  category: 'OTHER_FILES',
+                  requirementId: null,
+                  message:
+                    "Max files (1) limit reached for requirement 'Requirement 1'. Placed in Other Files.",
+                }
+              : {
+                  allowed: true,
+                  outcome: 'ACCEPT',
+                  category: 'REQUIREMENT',
+                  requirementId: request.requirementId,
+                };
           return {
             decision,
             result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }),

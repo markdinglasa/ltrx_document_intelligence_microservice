@@ -9,6 +9,10 @@ import { OCR_BATCH_QUEUE, OCR_PROCESSING_QUEUE } from '../../../shared/common/oc
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { BatchUploadJobData, OcrJobData } from '../../queue/ocr-queue.constants.js';
+import {
+  ParentOcrCompletionResult,
+  ParentOcrCompletionService,
+} from '../../queue/services/parent-ocr-completion.service.js';
 
 export interface ReconciliationResult {
   scanned: number;
@@ -31,6 +35,7 @@ export class OcrReconciliationService {
     private readonly documentRepo: Repository<DocumentEntity>,
     @InjectRepository(TransactionServiceEntity)
     private readonly transactionServiceRepo: Repository<TransactionServiceEntity>,
+    private readonly parentOcrCompletionService: ParentOcrCompletionService,
   ) {}
 
   /**
@@ -96,6 +101,39 @@ export class OcrReconciliationService {
     let skipped = 0;
 
     for (const doc of stuckDocuments) {
+      if (doc.category === 'COMPOSITE') {
+        let parentResult: ParentOcrCompletionResult;
+        try {
+          parentResult = await this.parentOcrCompletionService.completeParentIfReady({
+            parentDocumentId: doc.id,
+            userId: doc.userId,
+            transactionId: doc.transactionId,
+          });
+        } catch (error: unknown) {
+          skipped++;
+          this.logger.error(
+            `Could not inspect composite child state; skipping re-enqueue: parentId=${doc.id}, error=${(error as Error).message}`,
+          );
+          continue;
+        }
+
+        if (['ERROR', 'WARNING', 'COMPLETED'].includes(parentResult.state)) {
+          skipped++;
+          this.logger.log(
+            `Finalized composite parent from child state: parentId=${doc.id}, state=${parentResult.state}, childCount=${parentResult.childCount}`,
+          );
+          continue;
+        }
+
+        if (parentResult.state === 'PENDING') {
+          skipped++;
+          this.logger.log(
+            `Skipped composite parent re-enqueue because children are still active: parentId=${doc.id}, childCount=${parentResult.childCount}`,
+          );
+          continue;
+        }
+      }
+
       // Check retry guard to prevent infinite loops (max 3 retries)
       const currentNotes = doc.notes || '';
       const retryMatch = new RegExp(/Reconciliation Attempt (\d+)/).exec(currentNotes);

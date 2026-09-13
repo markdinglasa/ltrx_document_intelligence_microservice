@@ -42,6 +42,7 @@ import { ExtractionService } from '../../extraction/services/extraction.service.
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
 import { DocumentRoutingNotificationService } from '../services/document-routing-notification.service.js';
+import { ParentOcrCompletionService } from '../services/parent-ocr-completion.service.js';
 import { OcrJobData } from '../ocr-queue.constants.js';
 
 @Processor(OCR_PROCESSING_QUEUE)
@@ -58,6 +59,7 @@ export class OcrProcessor extends WorkerHost {
     private readonly auditTrailService: AuditTrailService,
     private readonly classificationAuditService: ClassificationAuditService,
     private readonly documentRoutingNotificationService: DocumentRoutingNotificationService,
+    private readonly parentOcrCompletionService: ParentOcrCompletionService,
     @InjectQueue('notify_single_queue')
     private readonly notificationQueue: Queue,
     @InjectRepository(DocumentEntity)
@@ -294,18 +296,20 @@ export class OcrProcessor extends WorkerHost {
           ocrProcessedDate: new Date(),
         });
 
-        await this.documentRoutingNotificationService.publish({
-          userId,
-          transactionId,
-          documentId,
-          fileName,
-          reason: 'UNCLASSIFIED',
-          requirementId: null,
-          requirementName: null,
-          message: unclassifiedMessage,
-          details: classificationResolutionMethod || 'UNRESOLVED',
-          link: `/transactions/${transactionId}`,
-        });
+        if (!job.data.parentDocumentId) {
+          await this.documentRoutingNotificationService.publish({
+            userId,
+            transactionId,
+            documentId,
+            fileName,
+            reason: 'UNCLASSIFIED',
+            requirementId: null,
+            requirementName: null,
+            message: unclassifiedMessage,
+            details: classificationResolutionMethod || 'UNRESOLVED',
+            link: `/transactions/${transactionId}`,
+          });
+        }
 
         return {
           success: true,
@@ -350,7 +354,7 @@ export class OcrProcessor extends WorkerHost {
           },
         );
 
-          if (!guarded.decision.allowed) {
+        if (!guarded.decision.allowed) {
           const failureReason = guarded.decision.message || 'Requirement assignment rejected.';
           this.logger.warn(
             `Document ${documentId} for transaction ${transactionId} was rerouted to OTHER_FILES: ${failureReason}`,
@@ -383,7 +387,7 @@ export class OcrProcessor extends WorkerHost {
             }),
           );
 
-          if (guarded.decision.outcome === 'DUPLICATE') {
+          if (guarded.decision.outcome === 'DUPLICATE' && !job.data.parentDocumentId) {
             await this.documentRoutingNotificationService.publish({
               userId,
               transactionId,
@@ -692,48 +696,18 @@ export class OcrProcessor extends WorkerHost {
       throw error;
     } finally {
       if (job.data.parentDocumentId) {
-        await this.checkAndEmitParentCompletion(job.data.parentDocumentId, userId, transactionId);
-      }
-    }
-  }
-
-  private async checkAndEmitParentCompletion(
-    parentDocumentId: string,
-    userId: string,
-    transactionId: string,
-  ): Promise<void> {
-    try {
-      const pendingSiblingsCount = await this.documentRepo.count({
-        where: { parentDocumentId, ocrProcessed: false, deletedDate: IsNull() },
-      });
-
-      if (pendingSiblingsCount === 0) {
-        this.logger.log(
-          `All child documents for parent ${parentDocumentId} are processed. Emitting Completion event.`,
-        );
-
-        await this.documentRepo.update(parentDocumentId, {
-          ocrProcessed: true,
-          ocrProcessedDate: new Date(),
-          notes: 'OCR - Completed',
-        });
-
-        await this.notificationQueue.add('mismatch_notification', {
-          triggerUserId: userId,
-          payload: {
+        try {
+          await this.parentOcrCompletionService.completeParentIfReady({
+            parentDocumentId: job.data.parentDocumentId,
             userId,
-            type: 'OCR_STATUS_UPDATE',
-            documentId: parentDocumentId,
-            status: 'Completed',
-            message:
-              'All documentary requirements have been successfully classified and extracted.',
-          },
-        });
+            transactionId,
+          });
+        } catch (error: unknown) {
+          this.logger.error(
+            `Failed to finalize composite parent status: parentId=${job.data.parentDocumentId}, error=${(error as Error).message}`,
+          );
+        }
       }
-    } catch (err: any) {
-      this.logger.error(
-        `Error checking parent document completion for ${parentDocumentId}: ${err.message}`,
-      );
     }
   }
 

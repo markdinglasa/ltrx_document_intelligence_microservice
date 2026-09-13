@@ -19,6 +19,7 @@ import { ValidationModule } from '../validation/validation.module.js';
 import { BatchUploadProcessor } from './processors/batch-upload.processor.js';
 import { OcrProcessor } from './processors/ocr.processor.js';
 import { DocumentRoutingNotificationService } from './services/document-routing-notification.service.js';
+import { ParentOcrCompletionService } from './services/parent-ocr-completion.service.js';
 
 @Module({
   imports: [
@@ -59,6 +60,7 @@ import { DocumentRoutingNotificationService } from './services/document-routing-
     OcrProcessor,
     BatchUploadProcessor,
     DocumentRoutingNotificationService,
+    ParentOcrCompletionService,
   ],
   exports: [
     BullModule,
@@ -66,6 +68,7 @@ import { DocumentRoutingNotificationService } from './services/document-routing-
     PdfSplitterService,
     DocumentConversionService,
     DocumentRoutingNotificationService,
+    ParentOcrCompletionService,
   ],
 })
 export class QueueModule {}

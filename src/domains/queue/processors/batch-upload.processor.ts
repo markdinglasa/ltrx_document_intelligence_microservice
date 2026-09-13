@@ -12,6 +12,7 @@ import {
 } from '../../../shared/common/ocr-failure.util.js';
 import {
   OCR_BATCH_QUEUE,
+  OCR_LOW_CONFIDENCE_THRESHOLD,
   OCR_MODULE_NAME,
   OCR_PROCESSING_FAILURE_PREFIX,
   OCR_PROCESSING_QUEUE,
@@ -40,6 +41,7 @@ import { DocumentConversionService } from '../../../shared/utils/document-conver
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
 import { DocumentRoutingNotificationService } from '../services/document-routing-notification.service.js';
+import { ParentOcrCompletionService } from '../services/parent-ocr-completion.service.js';
 
 @Processor(OCR_BATCH_QUEUE)
 export class BatchUploadProcessor extends WorkerHost {
@@ -56,6 +58,7 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly classificationAuditService: ClassificationAuditService,
     private readonly auditTrailService: AuditTrailService,
     private readonly documentRoutingNotificationService: DocumentRoutingNotificationService,
+    private readonly parentOcrCompletionService: ParentOcrCompletionService,
     @InjectQueue(OCR_PROCESSING_QUEUE)
     private readonly ocrProcessingQueue: Queue<OcrJobData>,
     @InjectQueue('notify_single_queue')
@@ -165,6 +168,16 @@ export class BatchUploadProcessor extends WorkerHost {
           return { success: false, reason: permanentFailureReason };
         }
         throw error;
+      }
+
+      if (!ocrResult?.text || ocrResult.text.trim().length === 0) {
+        await this.handleUnreadableBatchDocument(job, OCRFailureReason.TEXT_EXTRACTION_FAILED);
+        return { success: false, reason: OCRFailureReason.TEXT_EXTRACTION_FAILED };
+      }
+
+      if (Number(ocrResult.confidence || 0) < OCR_LOW_CONFIDENCE_THRESHOLD) {
+        await this.handleUnreadableBatchDocument(job, OCRFailureReason.UNREADABLE_SCAN);
+        return { success: false, reason: OCRFailureReason.UNREADABLE_SCAN };
       }
 
       // Group text blocks by page
@@ -487,7 +500,7 @@ export class BatchUploadProcessor extends WorkerHost {
         }
         createdDocuments.push(savedDoc);
 
-        if (!groupInfo.requirementId) {
+        if (!groupInfo.requirementId && !job.data.documentId) {
           const invalidClassification =
             groupInfo.resolutionMethod === 'INVALID_CLASSIFICATION'
               ? 'INVALID_CLASSIFICATION'
@@ -554,6 +567,18 @@ export class BatchUploadProcessor extends WorkerHost {
       this.logger.log(
         `Batch upload processing complete: created ${createdDocuments.length} child documents from composite PDF`,
       );
+
+      try {
+        await this.parentOcrCompletionService.completeParentIfReady({
+          parentDocumentId: job.data.documentId,
+          userId,
+          transactionId,
+        });
+      } catch (error: unknown) {
+        this.logger.error(
+          `Failed to finalize composite parent status: parentId=${job.data.documentId || 'unknown'}, error=${(error as Error).message}`,
+        );
+      }
 
       return {
         success: true,
