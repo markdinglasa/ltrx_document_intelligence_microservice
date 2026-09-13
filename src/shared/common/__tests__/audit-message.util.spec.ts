@@ -27,7 +27,7 @@ describe('OCR audit message formatting', () => {
     });
 
     expect(message).toBe(
-      'We could not read document "deed-of-sale.pdf" for transaction TXN-2026-00123 with a requirement of "Deed of Absolute Sale" because the file is password protected.',
+      'We could not read document "deed-of-sale.pdf" for transaction TXN-2026-00123 with a requirement of "Deed of Absolute Sale". This PDF is password-protected. Please remove the password and upload it again.',
     );
     expect(message).not.toContain('{');
     expect(message).not.toContain('transactionId');

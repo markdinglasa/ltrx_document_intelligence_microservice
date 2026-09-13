@@ -22,6 +22,7 @@ import { ExtractionService } from '../../../extraction/services/extraction.servi
 import { ValidationService } from '../../../validation/services/validation.service.js';
 import { RequirementDocumentGuardService } from '../../../validation/services/requirement-document-guard.service.js';
 import { OcrProcessor } from '../ocr.processor.js';
+import { DocumentRoutingNotificationService } from '../../services/document-routing-notification.service.js';
 
 describe('OcrProcessor', () => {
   let processor: OcrProcessor;
@@ -39,6 +40,7 @@ describe('OcrProcessor', () => {
   let mockTxServiceRepo: any;
   let mockNotificationQueue: any;
   let mockRequirementDocumentGuardService: any;
+  let mockDocumentRoutingNotificationService: any;
 
   const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
   const MOCK_TX_ID = '6A528C54-7827-48AC-AD78-5E064BEA959D';
@@ -83,6 +85,7 @@ describe('OcrProcessor', () => {
         return { decision, result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }) };
       }),
     };
+    mockDocumentRoutingNotificationService = { publish: jest.fn().mockResolvedValue(undefined) };
 
     mockClassificationService = {
       classifyDocument: jest.fn().mockResolvedValue({
@@ -147,6 +150,7 @@ describe('OcrProcessor', () => {
         { provide: ExtractionService, useValue: mockExtractionService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
+        { provide: DocumentRoutingNotificationService, useValue: mockDocumentRoutingNotificationService },
         { provide: getQueueToken('notify_single_queue'), useValue: mockNotificationQueue },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
@@ -279,9 +283,91 @@ describe('OcrProcessor', () => {
         }),
       );
     });
+
+    it('should complete an unclassified document as OTHER_FILES and publish a warning', async () => {
+      mockClassificationService.classifyDocument.mockResolvedValueOnce(null);
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/unknown.pdf',
+          fileName: 'unknown.pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result).toEqual(expect.objectContaining({ success: true, status: OCRStatus.SUCCESS }));
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        MOCK_DOC_ID,
+        expect.objectContaining({
+          category: 'OTHER_FILES',
+          requirementId: null,
+          notes: expect.stringContaining('UNCLASSIFIED_DOCUMENT'),
+          ocrProcessFailedReason: null,
+        }),
+      );
+      expect(mockDocumentRoutingNotificationService.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: MOCK_DOC_ID,
+          reason: 'UNCLASSIFIED',
+          userId: MOCK_USER_ID,
+        }),
+      );
+      expect(mockExtractionService.saveExtractedFields).not.toHaveBeenCalled();
+    });
   });
 
   describe('process (maxFiles / duplicate guard)', () => {
+    it('should publish a duplicate warning when the guard reroutes the document', async () => {
+      mockClassificationService.classifyDocument.mockResolvedValueOnce({
+        requirementId: MOCK_REQ_ID,
+        requirementName: 'Transfer Certificate of Title',
+        confidence: 0.95,
+      });
+      mockRequirementDocumentGuardService.withAssignmentGuard.mockImplementationOnce(
+        async (_request: unknown, operation: (decision: unknown, manager: unknown) => Promise<unknown>) => {
+          const decision = {
+            allowed: false,
+            outcome: 'DUPLICATE',
+            category: 'OTHER_FILES',
+            requirementId: null,
+            requirementName: 'Transfer Certificate of Title',
+            existingDocumentId: 'existing-doc',
+            message: "The document is a duplicate of an existing 'Transfer Certificate of Title' document.",
+          };
+          return {
+            decision,
+            result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }),
+          };
+        },
+      );
+
+      const result = await processor.process({
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/duplicate.pdf',
+          fileName: 'duplicate.pdf',
+        },
+      } as unknown as Job);
+
+      expect(result.success).toBe(false);
+      expect(mockDocumentRoutingNotificationService.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: MOCK_DOC_ID,
+          reason: 'DUPLICATE',
+          existingDocumentId: 'existing-doc',
+          requirementName: 'Transfer Certificate of Title',
+        }),
+      );
+    });
+
     it('should re-route to OTHER_FILES and skip field extraction when requirement has reached maxFiles limit', async () => {
       mockClassificationService.classifyDocument.mockResolvedValueOnce({
         requirementId: MOCK_REQ_ID,
@@ -454,7 +540,75 @@ describe('OcrProcessor', () => {
       }));
     });
 
-    it('should catch unexpected errors, persist error status on document, and re-throw (AC 27, 28)', async () => {
+    it('should handle INVALID_DOCUMENT_TYPE from a Textract job as NOT_READABLE', async () => {
+      mockTextractService.extractText.mockRejectedValueOnce(
+        new Error('Textract job job-456 failed: INVALID_DOCUMENT_TYPE'),
+      );
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/unsupported.bin',
+          fileName: 'unsupported.bin',
+          requirementId: MOCK_REQ_ID,
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(false);
+      expect(result.status).toBe(OCRStatus.NOT_READABLE);
+      expect(result.failureReason).toBe(OCRFailureReason.UNSUPPORTED_CONTENT);
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        MOCK_DOC_ID,
+        expect.objectContaining({
+          ocrProcessed: true,
+          ocrProcessFailedReason: OCRFailureReason.UNSUPPORTED_CONTENT,
+        }),
+      );
+    });
+
+    it('should classify very low OCR confidence as an unreadable scan', async () => {
+      mockTextractService.extractTextFromS3.mockResolvedValueOnce({
+        text: 'indistinct text',
+        confidence: 20,
+        blocks: [],
+      });
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/blurred.pdf',
+          fileName: 'blurred.pdf',
+          requirementId: MOCK_REQ_ID,
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.status).toBe(OCRStatus.NOT_READABLE);
+      expect(result.failureReason).toBe(OCRFailureReason.UNREADABLE_SCAN);
+      expect(mockExtractionService.extractFields).toHaveBeenCalledWith(
+        '',
+        MOCK_REQ_ID,
+        MOCK_SERVICE_ID,
+      );
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        MOCK_DOC_ID,
+        expect.objectContaining({
+          ocrProcessFailedReason: OCRFailureReason.UNREADABLE_SCAN,
+          notes: 'OCR - Needs Replacement',
+        }),
+      );
+    });
+
+    it('should finalize an exhausted transient error as processing failed and re-throw', async () => {
       mockTextractService.extractTextFromS3.mockRejectedValueOnce(new Error('Textract service down'));
       mockTextractService.extractText.mockRejectedValueOnce(new Error('Textract service down'));
 
@@ -474,13 +628,43 @@ describe('OcrProcessor', () => {
 
       expect(mockDocRepo.update).toHaveBeenCalledWith(MOCK_DOC_ID, expect.objectContaining({
         ocrProcessed: true,
-        ocrProcessFailedReason: 'Textract service down',
+        ocrProcessFailedReason: 'OCR_PROCESSING_FAILED: Textract service down',
+        notes: 'OCR - Processing Failed',
       }));
 
       expect(mockOcrHistoryRepo.save).toHaveBeenCalledWith(expect.objectContaining({
         documentId: MOCK_DOC_ID,
         status: OCRHistoryStatus.FAILED_OCR,
       }));
+    });
+
+    it('keeps a transient failure processing when retry attempts remain', async () => {
+      mockTextractService.extractTextFromS3.mockRejectedValueOnce(new Error('Textract timeout'));
+
+      const mockJob = {
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/retry.pdf',
+          fileName: 'retry.pdf',
+          requirementId: MOCK_REQ_ID,
+        },
+      } as unknown as Job;
+
+      await expect(processor.process(mockJob)).rejects.toThrow('Textract timeout');
+
+      expect(mockDocRepo.update).toHaveBeenCalledWith(MOCK_DOC_ID, {
+        ocrProcessed: false,
+        ocrProcessFailedReason: null,
+        notes: 'OCR - Retrying (1/3)',
+      });
+      expect(mockAuditTrailService.create).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: OCRAuditAction.PROCESSING_FAILED }),
+      );
     });
   });
 });

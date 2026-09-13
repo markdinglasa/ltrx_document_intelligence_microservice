@@ -145,8 +145,8 @@ export class OcrReconciliationService {
             fileType: doc.type || 'application/pdf',
           },
           {
-            attempts: 2,
-            backoff: { type: 'exponential', delay: 3000 },
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 10000 },
           },
         );
 
@@ -172,8 +172,8 @@ export class OcrReconciliationService {
             requirementId: doc.requirementId || null,
           },
           {
-            attempts: 2,
-            backoff: { type: 'exponential', delay: 3000 },
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 10000 },
           },
         );
 

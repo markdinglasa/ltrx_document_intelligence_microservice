@@ -19,6 +19,7 @@ import { ValidationService } from '../../../validation/services/validation.servi
 import { RequirementDocumentGuardService } from '../../../validation/services/requirement-document-guard.service.js';
 import { OCRFailureReason } from '../../../../shared/common/ocr-enums.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
+import { DocumentRoutingNotificationService } from '../../services/document-routing-notification.service.js';
 
 describe('BatchUploadProcessor', () => {
   let processor: BatchUploadProcessor;
@@ -37,6 +38,8 @@ describe('BatchUploadProcessor', () => {
   let mockReqRepo: any;
   let mockTxRepo: any;
   let mockTxServiceRepo: any;
+  let mockDocumentRoutingNotificationService: any;
+  let mockNotificationQueue: any;
 
   beforeEach(async () => {
     mockS3Service = {
@@ -100,6 +103,8 @@ describe('BatchUploadProcessor', () => {
     mockOcrQueue = {
       add: jest.fn().mockResolvedValue({ id: 'job-1' }),
     };
+    mockDocumentRoutingNotificationService = { publish: jest.fn().mockResolvedValue(undefined) };
+    mockNotificationQueue = { add: jest.fn().mockResolvedValue({ id: 'notification-1' }) };
 
     mockDocRepo = {
       create: jest.fn((dto) => ({ id: `doc-${Math.random()}`, ...dto })),
@@ -144,8 +149,9 @@ describe('BatchUploadProcessor', () => {
         { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: ClassificationAuditService, useValue: mockClassificationAuditService },
+        { provide: DocumentRoutingNotificationService, useValue: mockDocumentRoutingNotificationService },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
-        { provide: getQueueToken('notify_single_queue'), useValue: { add: jest.fn() } },
+        { provide: getQueueToken('notify_single_queue'), useValue: mockNotificationQueue },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
         { provide: getRepositoryToken(OCRRequestHistoryEntity), useValue: mockOcrHistoryRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
@@ -232,6 +238,62 @@ describe('BatchUploadProcessor', () => {
       expect(mockS3Service.uploadFile).toHaveBeenCalledTimes(2);
       expect(mockDocRepo.save).toHaveBeenCalledTimes(2);
       expect(mockOcrQueue.add).toHaveBeenCalledTimes(2);
+    });
+
+    it('finalizes INVALID_DOCUMENT_TYPE as unsupported content without retrying', async () => {
+      mockValidationService.detectUnreadableConditions.mockReturnValueOnce({ isReadable: true });
+      mockTextractService.extractTextFromS3.mockRejectedValueOnce(
+        new Error('Textract job textract-job-1 failed: INVALID_DOCUMENT_TYPE'),
+      );
+
+      const mockJob = {
+        id: 'batch-invalid-type',
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+        data: {
+          transactionId: 'tx-100',
+          userId: 'user-1',
+          documentId: 'parent-invalid-type',
+          s3Key: 'invalid.pdf',
+          fileName: 'invalid.pdf',
+          fileSize: 10000,
+          fileType: 'application/pdf',
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result).toEqual({
+        success: false,
+        reason: OCRFailureReason.UNSUPPORTED_CONTENT,
+      });
+      expect(mockDocRepo.update).toHaveBeenCalledWith(
+        'parent-invalid-type',
+        expect.objectContaining({
+          ocrProcessed: true,
+          ocrConfidence: 0,
+          ocrProcessFailedReason: OCRFailureReason.UNSUPPORTED_CONTENT,
+          notes: 'OCR - Needs Replacement',
+        }),
+      );
+      expect(mockOcrQueue.add).not.toHaveBeenCalled();
+      expect(mockAuditTrailService.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'OCR Document Not Readable',
+          details: expect.stringContaining('file type is not supported'),
+        }),
+      );
+      expect(mockNotificationQueue.add).toHaveBeenCalledWith(
+        'ocr_status_update',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            reasonCode: 'UNSUPPORTED_CONTENT',
+            canReplace: true,
+            canRetry: false,
+            message: expect.not.stringContaining('INVALID_DOCUMENT_TYPE'),
+          }),
+        }),
+      );
     });
 
     it('should route segment to OTHER_FILES when requirement has reached maxFiles limit', async () => {
@@ -325,8 +387,8 @@ describe('BatchUploadProcessor', () => {
         'parent-doc-123',
         expect.objectContaining({
           ocrProcessed: true,
-          ocrProcessFailedReason: 'S3 download network error',
-          notes: 'OCR - Failed',
+          ocrProcessFailedReason: 'OCR_PROCESSING_FAILED: S3 download network error',
+          notes: 'OCR - Processing Failed',
         }),
       );
     });
@@ -375,6 +437,12 @@ describe('BatchUploadProcessor', () => {
           expect.objectContaining({ label: 'Other Unclassified Pages', pages: [1, 2] }),
         ]),
       );
+      expect(mockDocumentRoutingNotificationService.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reason: 'ORPHAN_PAGE',
+          transactionId: 'tx-100',
+        }),
+      );
     });
 
     it('should gracefully handle non-recoverable TypeError reading node without crashing BullMQ', async () => {
@@ -404,8 +472,8 @@ describe('BatchUploadProcessor', () => {
         'doc-node-err',
         expect.objectContaining({
           ocrProcessed: true,
-          ocrProcessFailedReason: expect.stringContaining("reading 'node'"),
-          notes: expect.stringContaining("reading 'node'"),
+          ocrProcessFailedReason: 'Corrupted File',
+          notes: 'OCR - Needs Replacement',
         }),
       );
     });

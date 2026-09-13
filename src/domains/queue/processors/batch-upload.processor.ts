@@ -7,12 +7,18 @@ import { randomUUID } from 'node:crypto';
 import { IsNull, Repository } from 'typeorm';
 import { formatOcrUnreadableAuditMessage } from '../../../shared/common/audit-message.util.js';
 import {
+  getOcrFailureMetadata,
+  getOcrProcessingFailureMetadata,
+} from '../../../shared/common/ocr-failure.util.js';
+import {
   OCR_BATCH_QUEUE,
   OCR_MODULE_NAME,
+  OCR_PROCESSING_FAILURE_PREFIX,
   OCR_PROCESSING_QUEUE,
   OCRAuditAction,
   OCRFailureReason,
   OCRHistoryStatus,
+  OCRStatus,
 } from '../../../shared/common/ocr-enums.js';
 import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
@@ -33,6 +39,7 @@ import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 import { DocumentConversionService } from '../../../shared/utils/document-conversion.service.js';
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
+import { DocumentRoutingNotificationService } from '../services/document-routing-notification.service.js';
 
 @Processor(OCR_BATCH_QUEUE)
 export class BatchUploadProcessor extends WorkerHost {
@@ -48,6 +55,7 @@ export class BatchUploadProcessor extends WorkerHost {
     private readonly requirementDocumentGuardService: RequirementDocumentGuardService,
     private readonly classificationAuditService: ClassificationAuditService,
     private readonly auditTrailService: AuditTrailService,
+    private readonly documentRoutingNotificationService: DocumentRoutingNotificationService,
     @InjectQueue(OCR_PROCESSING_QUEUE)
     private readonly ocrProcessingQueue: Queue<OcrJobData>,
     @InjectQueue('notify_single_queue')
@@ -136,22 +144,14 @@ export class BatchUploadProcessor extends WorkerHost {
           this.logger.log(`File '${fileName}' was converted to PDF before processing`);
         }
       } catch (conversionError: any) {
-        const reason = `File conversion failed for '${fileName}': ${conversionError.message}`;
-        this.logger.warn(reason);
+        const failureReason =
+          getPermanentTextractFailureReason(conversionError) || OCRFailureReason.CORRUPTED_FILE;
+        this.logger.warn(
+          `Permanent document conversion failure for '${fileName}': ${failureReason}`,
+        );
+        await this.handleUnreadableBatchDocument(job, failureReason);
 
-        // Gracefully mark the document as failed — do NOT throw/crash the worker
-        if (job.data.documentId) {
-          await this.documentRepo.update(job.data.documentId, {
-            ocrProcessed: true,
-            ocrProcessFailedReason: reason,
-            notes: 'OCR - Failed: File could not be converted to PDF',
-          });
-        }
-
-        return {
-          success: false,
-          reason,
-        };
+        return { success: false, reason: failureReason };
       }
 
       // 3. Perform OCR on the (now guaranteed) PDF
@@ -419,7 +419,7 @@ export class BatchUploadProcessor extends WorkerHost {
             parentDocumentId: job.data.documentId || null,
             type: 'application/pdf',
             isOCR: true,
-            ocrProcessed: false,
+            ocrProcessed: finalRequirementId === null,
             ocrText: '',
             ocrConfidence: 0,
             classificationConfidence: groupInfo.confidence,
@@ -465,11 +465,56 @@ export class BatchUploadProcessor extends WorkerHost {
                 link: `/transactions/${transactionId}`,
               },
             });
+
+            if (guarded.decision.outcome === 'DUPLICATE') {
+              await this.documentRoutingNotificationService.publish({
+                userId,
+                transactionId,
+                documentId: savedDoc.id,
+                fileName: savedDoc.originalFileName || formattedFileName,
+                reason: 'DUPLICATE',
+                requirementId: groupInfo.requirementId,
+                requirementName: guarded.decision.requirementName || requirement?.name || null,
+                existingDocumentId: guarded.decision.existingDocumentId || null,
+                message: guarded.decision.message || 'Duplicate document moved to Other Files.',
+                details: guarded.decision.message,
+                link: `/transactions/${transactionId}`,
+              });
+            }
           }
         } else {
           savedDoc = await this.documentRepo.save(createDocument(this.documentRepo));
         }
         createdDocuments.push(savedDoc);
+
+        if (!groupInfo.requirementId) {
+          const invalidClassification =
+            groupInfo.resolutionMethod === 'INVALID_CLASSIFICATION'
+              ? 'INVALID_CLASSIFICATION'
+              : 'UNCLASSIFIED';
+          const resolutionMethod =
+            groupInfo.resolutionMethod === 'FALLBACK_ALL_PAGES'
+              ? 'FALLBACK_ALL_PAGES'
+              : invalidClassification;
+          const unclassifiedMessage =
+            'We could not identify a matching requirement for this document. It was moved to Other Files for manual review.';
+          const reason =
+            groupInfo.resolutionMethod === 'FALLBACK_ORPHAN_PAGES'
+              ? 'ORPHAN_PAGE'
+              : resolutionMethod;
+          await this.documentRoutingNotificationService.publish({
+            userId,
+            transactionId,
+            documentId: savedDoc.id,
+            fileName: savedDoc.originalFileName || formattedFileName,
+            reason,
+            requirementId: null,
+            requirementName: split.label,
+            message: unclassifiedMessage,
+            details: groupInfo.resolutionMethod || null,
+            link: `/transactions/${transactionId}`,
+          });
+        }
 
         // Record classification audit telemetry for this segment
         await this.classificationAuditService.logClassification({
@@ -486,21 +531,24 @@ export class BatchUploadProcessor extends WorkerHost {
           requiresManualReview: groupInfo.requiresManualReview || wasRerouted,
         });
 
-        // 7. Enqueue each split document into OCR processing queue
-        await this.ocrProcessingQueue.add(`ocr-job-${savedDoc.id}`, {
-          documentId: savedDoc.id,
-          transactionId,
-          transactionServiceId: transactionServiceId || null,
-          serviceId: resolvedServiceId || null,
-          userId,
-          s3Key: splitKey,
-          fileName: savedDoc.originalFileName || formattedFileName,
-          fileSize: savedDoc.fileSize,
-          fileType: 'application/pdf',
-          requirementId: finalRequirementId,
-          requirementName: split.label,
-          parentDocumentId: job.data.documentId || null,
-        });
+        // 7. Only requirement-assigned documents need a second OCR pass.
+        // Unclassified and rerouted documents are already finalized as Other Files.
+        if (finalRequirementId) {
+          await this.ocrProcessingQueue.add(`ocr-job-${savedDoc.id}`, {
+            documentId: savedDoc.id,
+            transactionId,
+            transactionServiceId: transactionServiceId || null,
+            serviceId: resolvedServiceId || null,
+            userId,
+            s3Key: splitKey,
+            fileName: savedDoc.originalFileName || formattedFileName,
+            fileSize: savedDoc.fileSize,
+            fileType: 'application/pdf',
+            requirementId: finalRequirementId,
+            requirementName: split.label,
+            parentDocumentId: job.data.documentId || null,
+          });
+        }
       }
 
       this.logger.log(
@@ -513,8 +561,6 @@ export class BatchUploadProcessor extends WorkerHost {
         documentIds: createdDocuments.map((d) => d.id),
       };
     } catch (error: any) {
-      this.logger.error(`Error processing batch upload: ${error.message}`, error.stack);
-
       // Determine if this is a non-recoverable error (retrying won't help)
       const nonRecoverablePatterns = [
         'No PDF header found',
@@ -527,7 +573,20 @@ export class BatchUploadProcessor extends WorkerHost {
         'has no pages',
         'Failed to extract pages',
       ];
-      const permanentFailureReason = getPermanentTextractFailureReason(error);
+      const permanentFailureReason =
+        getPermanentTextractFailureReason(error) ||
+        (error.message?.toLowerCase().includes('unsupported file format')
+          ? OCRFailureReason.UNSUPPORTED_CONTENT
+          : nonRecoverablePatterns.some((pattern) => error.message?.includes(pattern))
+            ? OCRFailureReason.CORRUPTED_FILE
+            : undefined);
+      if (permanentFailureReason) {
+        this.logger.warn(
+          `Permanent document failure for batch job ${job.id}: ${permanentFailureReason}`,
+        );
+      } else {
+        this.logger.error(`Error processing batch upload: ${error.message}`, error.stack);
+      }
       if (permanentFailureReason) {
         await this.handleUnreadableBatchDocument(job, permanentFailureReason);
       }
@@ -535,16 +594,59 @@ export class BatchUploadProcessor extends WorkerHost {
         nonRecoverablePatterns.some((pattern) => error.message?.includes(pattern)) ||
         Boolean(permanentFailureReason);
 
-      // Gracefully persist failure info on the parent document so UI never hangs in "Processing"
-      if (job.data.documentId) {
+      const maxAttempts = Number(job.opts?.attempts || 1);
+      const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts;
+
+      // Permanent file failures are finalized by handleUnreadableBatchDocument.
+      if (job.data.documentId && !permanentFailureReason) {
         try {
           await this.documentRepo.update(job.data.documentId, {
-            ocrProcessed: true,
-            ocrProcessFailedReason: error.message || 'Batch splitting failed',
-            notes: isNonRecoverable ? `OCR - Failed: ${error.message}` : 'OCR - Failed',
+            ocrProcessed: isFinalAttempt,
+            ocrProcessFailedReason: isFinalAttempt
+              ? `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message || 'Batch splitting failed'}`
+              : null,
+            notes: isFinalAttempt
+              ? 'OCR - Processing Failed'
+              : `OCR - Retrying (${(job.attemptsMade || 0) + 1}/${maxAttempts})`,
+            ...(isFinalAttempt ? { ocrProcessedDate: new Date() } : {}),
           });
         } catch (dbErr: any) {
           this.logger.error(`Failed to update parent document failure state: ${dbErr.message}`);
+        }
+      }
+
+      if (!permanentFailureReason && isFinalAttempt) {
+        const failureMetadata = getOcrProcessingFailureMetadata(error.message);
+        await this.auditTrailService.create({
+          userId: job.data.userId,
+          action: OCRAuditAction.PROCESSING_FAILED,
+          entity: OCR_MODULE_NAME,
+          details: `The composite document "${job.data.fileName}" could not be processed. ${failureMetadata.message}`,
+          result: AuditTrailStatus.ERROR,
+        });
+
+        try {
+          await this.notificationQueue.add('ocr_status_update', {
+            triggerUserId: job.data.userId,
+            payload: {
+              userId: job.data.userId,
+              type: 'OCR_STATUS_UPDATE',
+              event: 'OCR_STATUS_UPDATE',
+              documentId: job.data.documentId,
+              fileName: job.data.fileName,
+              status: OCRStatus.PROCESSING_FAILED,
+              reasonCode: failureMetadata.reasonCode,
+              message: failureMetadata.message,
+              details: failureMetadata.message,
+              canReplace: failureMetadata.canReplace,
+              canRetry: failureMetadata.canRetry,
+              link: `/transactions/${job.data.transactionId}`,
+            },
+          });
+        } catch (notificationError: any) {
+          this.logger.warn(
+            `Failed to notify batch processing failure for ${job.data.documentId}: ${notificationError.message}`,
+          );
         }
       }
 
@@ -576,7 +678,7 @@ export class BatchUploadProcessor extends WorkerHost {
       ocrText: '',
       ocrConfidence: 0,
       ocrProcessFailedReason: failureReason,
-      notes: `OCR - Not Readable: ${failureReason}`,
+      notes: 'OCR - Needs Replacement',
       ocrProcessedDate: new Date(),
     });
 
@@ -614,6 +716,8 @@ export class BatchUploadProcessor extends WorkerHost {
       result: AuditTrailStatus.FAILED,
     });
 
+    const failureMetadata = getOcrFailureMetadata(failureReason);
+
     try {
       await this.notificationQueue.add('ocr_status_update', {
         triggerUserId: userId,
@@ -623,12 +727,12 @@ export class BatchUploadProcessor extends WorkerHost {
           event: 'OCR_STATUS_UPDATE',
           documentId,
           fileName,
-          status: 'Error',
-          message:
-            failureReason === OCRFailureReason.PASSWORD_PROTECTED
-              ? 'This PDF is password-protected. Please upload an unlocked PDF.'
-              : `OCR could not read this document: ${failureReason}`,
-          details: failureReason,
+          status: OCRStatus.NOT_READABLE,
+          reasonCode: failureMetadata.reasonCode,
+          message: failureMetadata.message,
+          details: failureMetadata.message,
+          canReplace: failureMetadata.canReplace,
+          canRetry: failureMetadata.canRetry,
           link: `/transactions/${transactionId}`,
         },
       });

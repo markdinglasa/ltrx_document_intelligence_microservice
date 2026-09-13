@@ -1,12 +1,11 @@
-import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { IsNull, Repository } from 'typeorm';
 import { OCRFailureReason } from '../../../shared/common/ocr-enums.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
-import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
-import { IsNull, Repository } from 'typeorm';
-import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
+import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
+import { sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { IValidationService } from './validation.service.abstract.js';
 
 /**
@@ -136,12 +135,18 @@ export class ValidationService extends IValidationService {
       }
 
       const allowedIds = new Set(
-        requirement.acceptedGovernmentIds
-          .split(',')
-          .map((id) => id.trim().toLowerCase().replace(/[\s_-]+/g, '')),
+        requirement.acceptedGovernmentIds.split(',').map((id) =>
+          id
+            .trim()
+            .toLowerCase()
+            .replace(/[\s_-]+/g, ''),
+        ),
       );
 
-      const normalizedDetected = detectedIdType.trim().toLowerCase().replace(/[\s_-]+/g, '');
+      const normalizedDetected = detectedIdType
+        .trim()
+        .toLowerCase()
+        .replace(/[\s_-]+/g, '');
 
       if (!allowedIds.has(normalizedDetected)) {
         return {
@@ -167,7 +172,14 @@ export class ValidationService extends IValidationService {
     requirementId?: string | null,
     serviceId?: string | null,
     fileBuffer?: Buffer | null,
-  ): Promise<{ isDuplicate: boolean; message?: string }> {
+  ): Promise<{
+    isDuplicate: boolean;
+    reason?: 'DUPLICATE';
+    message?: string;
+    existingDocumentId?: string;
+    requirementId?: string | null;
+    requirementName?: string | null;
+  }> {
     try {
       const sanitizedTxId = sanitizeGuid(transactionId);
       const sanitizedReqId = sanitizeGuid(requirementId);
@@ -188,10 +200,7 @@ export class ValidationService extends IValidationService {
       });
 
       if (existingDoc) {
-        return {
-          isDuplicate: true,
-          message: 'The selected file has already been uploaded for this transaction.',
-        };
+        return this.duplicateResult(existingDoc);
       }
 
       // 1b. Normalized file duplicate check:
@@ -212,10 +221,7 @@ export class ValidationService extends IValidationService {
 
       for (const doc of sameSizeDocs) {
         if (doc.originalFileName && normalizeFileName(doc.originalFileName) === targetNormalized) {
-          return {
-            isDuplicate: true,
-            message: 'The selected file has already been uploaded for this transaction.',
-          };
+          return this.duplicateResult(doc);
         }
       }
 
@@ -224,6 +230,35 @@ export class ValidationService extends IValidationService {
       this.logger.error(`Error checking duplicate: ${error.message}`, error.stack);
       throw error;
     }
+  }
+
+  private async duplicateResult(document: DocumentEntity): Promise<{
+    isDuplicate: true;
+    reason: 'DUPLICATE';
+    message: string;
+    existingDocumentId: string;
+    requirementId: string | null;
+    requirementName: string | null;
+  }> {
+    let requirementName: string | null = null;
+    if (document.requirementId) {
+      const requirement = await this.requirementRepository.findOne({
+        where: { id: document.requirementId, deletedDate: IsNull() },
+      });
+      requirementName = requirement?.name || null;
+    }
+
+    const message = requirementName
+      ? `The selected file is a duplicate of an existing '${requirementName}' document and was not added to the requirement.`
+      : 'The selected file has already been uploaded for this transaction.';
+    return {
+      isDuplicate: true,
+      reason: 'DUPLICATE',
+      message,
+      existingDocumentId: document.id,
+      requirementId: document.requirementId || null,
+      requirementName,
+    };
   }
 
   /** Supported extensions for OCR extraction */
@@ -256,7 +291,12 @@ export class ValidationService extends IValidationService {
         return { isReadable: false, failureReason: OCRFailureReason.UNSUPPORTED_CONTENT };
       }
 
-      if (fileType && !fileType.includes('pdf') && !fileType.includes('image') && !fileType.includes('octet-stream')) {
+      if (
+        fileType &&
+        !fileType.includes('pdf') &&
+        !fileType.includes('image') &&
+        !fileType.includes('octet-stream')
+      ) {
         return { isReadable: false, failureReason: OCRFailureReason.UNSUPPORTED_CONTENT };
       }
 

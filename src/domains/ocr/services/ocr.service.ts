@@ -7,10 +7,13 @@ import { In, IsNull, Repository } from 'typeorm';
 import {
   OCR_BATCH_QUEUE,
   OCR_MODULE_NAME,
+  OCR_PROCESSING_FAILURE_PREFIX,
   OCR_PROCESSING_QUEUE,
   OCRAuditAction,
+  OCRReasonCode,
   OCRStatus,
 } from '../../../shared/common/ocr-enums.js';
+import { getOcrFailureMetadata, getOcrProcessingFailureMetadata } from '../../../shared/common/ocr-failure.util.js';
 import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
@@ -20,6 +23,7 @@ import { ExtractionService } from '../../extraction/services/extraction.service.
 import { BatchUploadJobData, OcrJobData } from '../../queue/ocr-queue.constants.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
+import { DocumentRoutingNotificationService } from '../../queue/services/document-routing-notification.service.js';
 import { ProcessBatchDto } from '../dtos/process-batch.dto.js';
 import { ProcessReplacementDto } from '../dtos/process-replacement.dto.js';
 import { UpdateFieldDto } from '../dtos/update-field.dto.js';
@@ -38,6 +42,7 @@ export class OcrService extends IOcrService {
     private readonly requirementDocumentGuardService: RequirementDocumentGuardService,
     private readonly s3Service: S3Service,
     private readonly extractionService: ExtractionService,
+    private readonly documentRoutingNotificationService: DocumentRoutingNotificationService,
     private readonly auditTrailService: AuditTrailService,
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
@@ -81,6 +86,21 @@ export class OcrService extends IOcrService {
       );
 
       if (dupCheck.isDuplicate) {
+        await this.documentRoutingNotificationService.publish({
+          userId: dto.userId,
+          transactionId: dto.transactionId,
+          documentId: doc.documentId,
+          fileName: doc.fileName,
+          reason: 'DUPLICATE',
+          requirementId: dupCheck.requirementId || doc.requirementId || null,
+          requirementName: dupCheck.requirementName || null,
+          existingDocumentId: dupCheck.existingDocumentId || null,
+          message:
+            dupCheck.message ||
+            'This document is a duplicate and was not added to the requirement.',
+          details: dupCheck.message,
+          link: `/transactions/${dto.transactionId}`,
+        });
         results.push({
           documentId: doc.documentId,
           fileName: doc.fileName,
@@ -134,6 +154,21 @@ export class OcrService extends IOcrService {
         );
 
         if (!guarded.decision.allowed) {
+          if (guarded.decision.outcome === 'DUPLICATE') {
+            await this.documentRoutingNotificationService.publish({
+              userId: dto.userId,
+              transactionId: dto.transactionId,
+              documentId: doc.documentId,
+              fileName: doc.fileName,
+              reason: 'DUPLICATE',
+              requirementId: doc.requirementId,
+              requirementName: guarded.decision.requirementName || null,
+              existingDocumentId: guarded.decision.existingDocumentId || null,
+              message: guarded.decision.message || 'Duplicate document moved to Other Files.',
+              details: guarded.decision.message,
+              link: `/transactions/${dto.transactionId}`,
+            });
+          }
           results.push({
             documentId: doc.documentId,
             fileName: doc.fileName,
@@ -200,7 +235,10 @@ export class OcrService extends IOcrService {
     // Reset failure indicator on the document
     await this.documentRepo.update(dto.documentId, {
       ocrProcessed: false,
+      ocrText: '',
+      ocrConfidence: 0,
       ocrProcessFailedReason: null,
+      notes: 'OCR - Replacement queued',
       contentHash: null,
       fileURL: dto.s3Key,
       fileSize: dto.fileSize,
@@ -248,8 +286,11 @@ export class OcrService extends IOcrService {
     {
       documentId: string;
       status: OCRStatus;
+      reasonCode: OCRReasonCode | null;
       confidence: number;
       failedReason: string | null;
+      canReplace: boolean;
+      canRetry: boolean;
       processedDate: Date | null;
     }[]
   > {
@@ -263,13 +304,20 @@ export class OcrService extends IOcrService {
 
     return documents.map((doc) => {
       let status: OCRStatus = OCRStatus.PROCESSING;
+      let failureMetadata = getOcrFailureMetadata(null);
 
       if (doc.ocrProcessed) {
         if (doc.ocrProcessFailedReason) {
-          status =
-            doc.ocrConfidence === 0 && doc.ocrText === ''
-              ? OCRStatus.NOT_READABLE
-              : OCRStatus.PROCESSING_FAILED;
+          const mappedFailure = getOcrFailureMetadata(doc.ocrProcessFailedReason);
+          const isProcessingFailure = doc.ocrProcessFailedReason.startsWith(
+            OCR_PROCESSING_FAILURE_PREFIX,
+          ) || mappedFailure.reasonCode === OCRReasonCode.OCR_SERVICE_UNAVAILABLE;
+          status = isProcessingFailure ? OCRStatus.PROCESSING_FAILED : OCRStatus.NOT_READABLE;
+          failureMetadata = isProcessingFailure
+            ? getOcrProcessingFailureMetadata(
+                doc.ocrProcessFailedReason.slice(OCR_PROCESSING_FAILURE_PREFIX.length).trim(),
+              )
+            : getOcrFailureMetadata(doc.ocrProcessFailedReason);
         } else {
           status = OCRStatus.SUCCESS;
         }
@@ -278,8 +326,16 @@ export class OcrService extends IOcrService {
       return {
         documentId: doc.id,
         status,
+        reasonCode: status === OCRStatus.PROCESSING || status === OCRStatus.SUCCESS
+          ? null
+          : failureMetadata.reasonCode,
         confidence: Number(doc.ocrConfidence || 0),
-        failedReason: doc.ocrProcessFailedReason,
+        failedReason:
+          status === OCRStatus.PROCESSING || status === OCRStatus.SUCCESS
+            ? null
+            : failureMetadata.message,
+        canReplace: status === OCRStatus.NOT_READABLE && failureMetadata.canReplace,
+        canRetry: status === OCRStatus.PROCESSING_FAILED && failureMetadata.canRetry,
         processedDate: doc.ocrProcessedDate,
       };
     });

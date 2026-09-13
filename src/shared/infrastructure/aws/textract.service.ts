@@ -17,6 +17,7 @@ import {
   ExtractionResult,
 } from './textract.service.abstract.js';
 import { normalizeS3Key } from './s3.service.js';
+import { getPermanentTextractFailureReason } from './textract-error.util.js';
 
 export type { ExtractedBlock, ExtractionResult };
 
@@ -118,16 +119,18 @@ export class TextractService extends ITextractService {
       return this._mapBlocksToExtractionResult(allBlocks);
     } catch (error) {
       const metadata = (error as { $metadata?: { requestId?: string } })?.$metadata;
-      this.logger.error(
-        `Textract extraction failed: ${JSON.stringify({
+      const logMessage = `Textract extraction failed: ${JSON.stringify({
           s3Key: cleanKey,
           jobId,
           requestId: metadata?.requestId,
           errorName: (error as { name?: string })?.name,
           message: (error as { message?: string })?.message,
-        })}`,
-        error,
-      );
+        })}`;
+      if (getPermanentTextractFailureReason(error)) {
+        this.logger.warn(logMessage);
+      } else {
+        this.logger.error(logMessage, error);
+      }
       throw error;
     }
   }

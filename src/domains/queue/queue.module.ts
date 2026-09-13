@@ -18,12 +18,25 @@ import { ExtractionModule } from '../extraction/extraction.module.js';
 import { ValidationModule } from '../validation/validation.module.js';
 import { BatchUploadProcessor } from './processors/batch-upload.processor.js';
 import { OcrProcessor } from './processors/ocr.processor.js';
+import { DocumentRoutingNotificationService } from './services/document-routing-notification.service.js';
 
 @Module({
   imports: [
     BullModule.registerQueue(
-      { name: OCR_PROCESSING_QUEUE },
-      { name: OCR_BATCH_QUEUE },
+      {
+        name: OCR_PROCESSING_QUEUE,
+        defaultJobOptions: {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 10000 },
+        },
+      },
+      {
+        name: OCR_BATCH_QUEUE,
+        defaultJobOptions: {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 10000 },
+        },
+      },
       { name: 'notify_single_queue' },
     ),
     TypeOrmModule.forFeature([
@@ -45,12 +58,14 @@ import { OcrProcessor } from './processors/ocr.processor.js';
     DocumentConversionService,
     OcrProcessor,
     BatchUploadProcessor,
+    DocumentRoutingNotificationService,
   ],
   exports: [
     BullModule,
     IPdfSplitterService,
     PdfSplitterService,
     DocumentConversionService,
+    DocumentRoutingNotificationService,
   ],
 })
 export class QueueModule {}

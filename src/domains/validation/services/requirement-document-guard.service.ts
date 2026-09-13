@@ -34,6 +34,7 @@ export interface RequirementAssignmentDecision {
   requirementId: string | null;
   message?: string;
   existingDocumentId?: string;
+  requirementName?: string;
 }
 
 @Injectable()
@@ -159,8 +160,9 @@ export class RequirementDocumentGuardService {
       outcome: 'DUPLICATE',
       category: 'OTHER_FILES',
       requirementId: null,
-      existingDocumentId,
-      message: `The document is a duplicate of an existing '${requirementName}' document.`,
+        existingDocumentId,
+        requirementName,
+        message: `The document is a duplicate of an existing '${requirementName}' document.`,
     };
   }
 }

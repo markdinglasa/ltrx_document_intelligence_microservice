@@ -42,8 +42,21 @@ export enum OCRFailureReason {
   TEXT_EXTRACTION_FAILED = 'OCR Service Unable to Extract Text',
 }
 
+/** Stable reason codes returned by the OCR status API. */
+export enum OCRReasonCode {
+  BLANK_DOCUMENT = 'BLANK_DOCUMENT',
+  CORRUPTED_FILE = 'CORRUPTED_FILE',
+  PASSWORD_PROTECTED = 'PASSWORD_PROTECTED',
+  ENCRYPTED_FILE = 'ENCRYPTED_FILE',
+  UNSUPPORTED_CONTENT = 'UNSUPPORTED_CONTENT',
+  UNREADABLE_SCAN = 'UNREADABLE_SCAN',
+  TEXT_EXTRACTION_FAILED = 'TEXT_EXTRACTION_FAILED',
+  OCR_SERVICE_UNAVAILABLE = 'OCR_SERVICE_UNAVAILABLE',
+}
+
 /** The module name used in Audit Trail entries. */
 export const OCR_MODULE_NAME = 'OCR Processing';
+export const OCR_PROCESSING_FAILURE_PREFIX = 'OCR_PROCESSING_FAILED:';
 
 /** BullMQ queue names. */
 export const OCR_PROCESSING_QUEUE = 'ocr-processing';

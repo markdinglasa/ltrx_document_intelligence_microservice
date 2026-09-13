@@ -11,7 +11,13 @@ import {
   formatOcrUnreadableAuditMessage,
 } from '../../../shared/common/audit-message.util.js';
 import {
+  getOcrFailureMetadata,
+  getOcrProcessingFailureMetadata,
+} from '../../../shared/common/ocr-failure.util.js';
+import {
   OCR_MODULE_NAME,
+  OCR_LOW_CONFIDENCE_THRESHOLD,
+  OCR_PROCESSING_FAILURE_PREFIX,
   OCR_PROCESSING_QUEUE,
   OCRAuditAction,
   OCRFailureReason,
@@ -35,6 +41,7 @@ import { ClassificationService } from '../../classification/services/classificat
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
+import { DocumentRoutingNotificationService } from '../services/document-routing-notification.service.js';
 import { OcrJobData } from '../ocr-queue.constants.js';
 
 @Processor(OCR_PROCESSING_QUEUE)
@@ -50,6 +57,7 @@ export class OcrProcessor extends WorkerHost {
     private readonly extractionService: ExtractionService,
     private readonly auditTrailService: AuditTrailService,
     private readonly classificationAuditService: ClassificationAuditService,
+    private readonly documentRoutingNotificationService: DocumentRoutingNotificationService,
     @InjectQueue('notify_single_queue')
     private readonly notificationQueue: Queue,
     @InjectRepository(DocumentEntity)
@@ -204,6 +212,25 @@ export class OcrProcessor extends WorkerHost {
         };
       }
 
+      if (Number(ocrResult.confidence || 0) < OCR_LOW_CONFIDENCE_THRESHOLD) {
+        const failureReason = OCRFailureReason.UNREADABLE_SCAN;
+        await this.handleUnreadableDocument(
+          documentId,
+          userId,
+          transactionId,
+          requirementName,
+          fileName,
+          failureReason,
+          resolvedServiceId,
+          activeRequirementId,
+        );
+        return {
+          success: false,
+          status: OCRStatus.NOT_READABLE,
+          failureReason,
+        };
+      }
+
       // 4. Document Classification (if not already classified)
       let classificationAuditInfo: {
         confidence?: number;
@@ -211,12 +238,14 @@ export class OcrProcessor extends WorkerHost {
         resolutionMethod?: string;
         requiresManualReview?: boolean;
       } | null = null;
+      let classificationResolutionMethod: string | undefined;
 
       if (!activeRequirementId && resolvedServiceId && isValidGuid(resolvedServiceId)) {
         const classification = await this.classificationService.classifyDocument(
           ocrResult.text,
           resolvedServiceId,
         );
+        classificationResolutionMethod = classification?.resolutionMethod;
         if (classification?.requirementId && isValidGuid(classification.requirementId)) {
           activeRequirementId = sanitizeGuid(classification.requirementId);
           requirementName = classification.requirementName;
@@ -249,6 +278,40 @@ export class OcrProcessor extends WorkerHost {
             requiresManualReview: classification.requiresManualReview,
           });
         }
+      }
+
+      if (!activeRequirementId) {
+        const unclassifiedMessage =
+          'We could not identify a matching requirement for this document. It was moved to Other Files for manual review.';
+        await this.documentRepo.update(documentId, {
+          category: 'OTHER_FILES',
+          requirementId: null,
+          ocrProcessed: true,
+          ocrText: ocrResult.text.substring(0, 255),
+          ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
+          ocrProcessFailedReason: null,
+          notes: `UNCLASSIFIED_DOCUMENT: ${unclassifiedMessage}`,
+          ocrProcessedDate: new Date(),
+        });
+
+        await this.documentRoutingNotificationService.publish({
+          userId,
+          transactionId,
+          documentId,
+          fileName,
+          reason: 'UNCLASSIFIED',
+          requirementId: null,
+          requirementName: null,
+          message: unclassifiedMessage,
+          details: classificationResolutionMethod || 'UNRESOLVED',
+          link: `/transactions/${transactionId}`,
+        });
+
+        return {
+          success: true,
+          status: OCRStatus.SUCCESS,
+          failureReason: 'UNCLASSIFIED_DOCUMENT',
+        };
       }
 
       // 4b. Centralized duplicate and maxFiles guard.
@@ -287,7 +350,7 @@ export class OcrProcessor extends WorkerHost {
           },
         );
 
-        if (!guarded.decision.allowed) {
+          if (!guarded.decision.allowed) {
           const failureReason = guarded.decision.message || 'Requirement assignment rejected.';
           this.logger.warn(
             `Document ${documentId} for transaction ${transactionId} was rerouted to OTHER_FILES: ${failureReason}`,
@@ -319,6 +382,22 @@ export class OcrProcessor extends WorkerHost {
               timestamp: new Date(),
             }),
           );
+
+          if (guarded.decision.outcome === 'DUPLICATE') {
+            await this.documentRoutingNotificationService.publish({
+              userId,
+              transactionId,
+              documentId,
+              fileName,
+              reason: 'DUPLICATE',
+              requirementId: activeRequirementId,
+              requirementName: guarded.decision.requirementName || requirementName,
+              existingDocumentId: guarded.decision.existingDocumentId || null,
+              message: failureReason,
+              details: failureReason,
+              link: `/transactions/${transactionId}`,
+            });
+          }
 
           return {
             success: false,
@@ -515,11 +594,22 @@ export class OcrProcessor extends WorkerHost {
       );
 
       // Persist failure info on document
-      await this.documentRepo.update(documentId, {
-        ocrProcessed: true,
-        ocrProcessFailedReason: error.message,
-        ocrProcessedDate: new Date(),
-      });
+      const maxAttempts = Number(job.opts?.attempts || 1);
+      const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts;
+      if (isFinalAttempt) {
+        await this.documentRepo.update(documentId, {
+          ocrProcessed: true,
+          ocrProcessFailedReason: `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message}`,
+          notes: 'OCR - Processing Failed',
+          ocrProcessedDate: new Date(),
+        });
+      } else {
+        await this.documentRepo.update(documentId, {
+          ocrProcessed: false,
+          ocrProcessFailedReason: null,
+          notes: `OCR - Retrying (${(job.attemptsMade || 0) + 1}/${maxAttempts})`,
+        });
+      }
 
       // Log to OCRRequestHistory
       await this.ocrHistoryRepo.save(
@@ -534,19 +624,47 @@ export class OcrProcessor extends WorkerHost {
         }),
       );
 
-      // Record Audit Trail
-      await this.auditTrailService.create({
-        userId,
-        action: OCRAuditAction.PROCESSING_FAILED,
-        entity: OCR_MODULE_NAME,
-        details: formatOcrFailureAuditMessage({
-          transactionNumber,
-          requirementName,
-          fileName,
-          failureReason: error.message,
-        }),
-        result: AuditTrailStatus.ERROR,
-      });
+      if (isFinalAttempt) {
+        const failureMetadata = getOcrProcessingFailureMetadata(error.message);
+
+        // Record Audit Trail only once the retry budget is exhausted.
+        await this.auditTrailService.create({
+          userId,
+          action: OCRAuditAction.PROCESSING_FAILED,
+          entity: OCR_MODULE_NAME,
+          details: formatOcrFailureAuditMessage({
+            transactionNumber,
+            requirementName,
+            fileName,
+            failureReason: failureMetadata.message,
+          }),
+          result: AuditTrailStatus.ERROR,
+        });
+
+        try {
+          await this.notificationQueue.add('ocr_status_update', {
+            triggerUserId: userId,
+            payload: {
+              userId,
+              type: 'OCR_STATUS_UPDATE',
+              event: 'OCR_STATUS_UPDATE',
+              documentId,
+              fileName,
+              status: OCRStatus.PROCESSING_FAILED,
+              reasonCode: failureMetadata.reasonCode,
+              message: failureMetadata.message,
+              details: failureMetadata.message,
+              canReplace: failureMetadata.canReplace,
+              canRetry: failureMetadata.canRetry,
+              link: `/transactions/${transactionId}`,
+            },
+          });
+        } catch (notificationError: any) {
+          this.logger.warn(
+            `Failed to notify processing failure for ${documentId}: ${notificationError.message}`,
+          );
+        }
+      }
 
       // Emit per-document OCR_STATUS_UPDATE for error so the frontend widget updates this item
       try {
@@ -636,6 +754,7 @@ export class OcrProcessor extends WorkerHost {
       ocrText: '',
       ocrConfidence: 0,
       ocrProcessFailedReason: failureReason,
+      notes: 'OCR - Needs Replacement',
       ocrProcessedDate: new Date(),
     });
 
@@ -682,5 +801,30 @@ export class OcrProcessor extends WorkerHost {
       }),
       result: AuditTrailStatus.FAILED,
     });
+
+    const failureMetadata = getOcrFailureMetadata(failureReason);
+    try {
+      await this.notificationQueue.add('ocr_status_update', {
+        triggerUserId: userId,
+        payload: {
+          userId,
+          type: 'OCR_STATUS_UPDATE',
+          event: 'OCR_STATUS_UPDATE',
+          documentId,
+          fileName,
+          status: OCRStatus.NOT_READABLE,
+          reasonCode: failureMetadata.reasonCode,
+          message: failureMetadata.message,
+          details: failureMetadata.message,
+          canReplace: failureMetadata.canReplace,
+          canRetry: failureMetadata.canRetry,
+          link: `/transactions/${transactionId}`,
+        },
+      });
+    } catch (notificationError: any) {
+      this.logger.warn(
+        `Failed to notify unreadable document ${documentId}: ${notificationError.message}`,
+      );
+    }
   }
 }
