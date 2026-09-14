@@ -1,7 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
-import { BedrockService } from '../../../shared/infrastructure/aws/bedrock.service.js';
+import {
+  BedrockService,
+  isNonRetryableBedrockError,
+} from '../../../shared/infrastructure/aws/bedrock.service.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import ServiceChecklistEntity from '../../../shared/infrastructure/database/entities/service-checklist.entity.js';
@@ -467,6 +470,10 @@ export class ClassificationService extends IClassificationService {
             });
           }
         } catch (bedrockErr: any) {
+          if (isNonRetryableBedrockError(bedrockErr)) {
+            throw bedrockErr;
+          }
+
           this.logger.warn(
             `Multi-page Bedrock classification failed, falling back to page-by-page: ${bedrockErr.message}`,
           );

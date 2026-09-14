@@ -101,6 +101,39 @@ describe('OcrHealthService', () => {
       expect(status.services.bedrock.status).toBe('not_configured');
     });
 
+    it('reports the configured Bedrock model family for Nova', async () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        const config: Record<string, string> = {
+          'aws.region': 'ap-southeast-1',
+          'aws.accessKeyId': 'test-key',
+          'aws.secretAccessKey': 'test-secret',
+          'aws.bedrock.modelId': 'global.amazon.nova-2-lite-v1:0',
+        };
+        return config[key];
+      });
+
+      const status = await service.checkBedrock();
+
+      expect(status).toMatchObject({
+        status: 'up',
+        modelId: 'global.amazon.nova-2-lite-v1:0',
+        modelFamily: 'nova',
+        isInferenceProfile: true,
+      });
+    });
+
+    it('reports unsupported Bedrock models as down', async () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'aws.bedrock.modelId') return 'cohere.command-text-v14';
+        return 'test-val';
+      });
+
+      const status = await service.checkBedrock();
+
+      expect(status.status).toBe('down');
+      expect(status.message).toContain('Supported model families');
+    });
+
     it('should return isOnline: false when database is down', async () => {
       mockDataSource.query.mockRejectedValueOnce(new Error('Connection lost'));
 

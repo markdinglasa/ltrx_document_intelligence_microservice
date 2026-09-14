@@ -186,6 +186,16 @@ Before getting started, ensure you have the following software installed:
      JWT_REFRESH_SECRET=your_jwt_refresh_secret
      ENCRYPTION_PASSPHRASE=your_passphrase
      ```
+   - **AWS Bedrock**:
+     ```env
+     AWS_REGION=ap-southeast-1
+     AWS_ACCESS_KEY_ID=your_access_key_id
+     AWS_SECRET_ACCESS_KEY=your_secret_access_key
+     BEDROCK_MODEL_ID=global.amazon.nova-2-lite-v1:0
+     ```
+     Nova 2 Lite must be configured with the global inference-profile ID or an approved inference-profile ARN. The bare `amazon.nova-2-lite-v1:0` ID is rejected by this service because it is not on-demand invocable in the configured deployment.
+
+     Global inference profiles require AWS permissions for `bedrock:InvokeModel` on the inference profile, the source-region foundation model, and the global foundation-model resource. Confirm organization SCPs permit the profile's cross-region destinations before deployment. Keep credentials in a secret manager or untracked environment file.
 
 ---
 

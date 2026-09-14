@@ -24,6 +24,59 @@ export type {
   RequirementCandidate,
 };
 
+export type BedrockModelFamily = 'nova' | 'claude';
+
+export function isBedrockInferenceProfile(modelId: string): boolean {
+  const normalizedModelId = modelId.trim().toLowerCase();
+
+  return (
+    normalizedModelId.startsWith('global.') ||
+    normalizedModelId.startsWith('us.') ||
+    normalizedModelId.startsWith('eu.') ||
+    normalizedModelId.startsWith('jp.') ||
+    normalizedModelId.startsWith('apac.') ||
+    normalizedModelId.includes(':inference-profile/')
+  );
+}
+
+export function getBedrockModelFamily(modelId: string): BedrockModelFamily {
+  const normalizedModelId = modelId.trim().toLowerCase();
+
+  if (normalizedModelId.includes('nova')) {
+    return 'nova';
+  }
+
+  if (normalizedModelId.includes('anthropic.claude')) {
+    return 'claude';
+  }
+
+  throw new Error(
+    `Unsupported Bedrock model '${modelId}'. Supported model families are Amazon Nova and Anthropic Claude.`,
+  );
+}
+
+export function validateBedrockModelId(modelId: string): void {
+  const normalizedModelId = modelId.trim().toLowerCase();
+
+  if (normalizedModelId === 'amazon.nova-2-lite-v1:0') {
+    throw new Error(
+      'Bare Nova 2 Lite model ID is not supported for this runtime. Use global.amazon.nova-2-lite-v1:0 or an approved inference-profile ARN.',
+    );
+  }
+}
+
+export function isNonRetryableBedrockError(error: unknown): boolean {
+  const candidate = error as {
+    name?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+
+  return (
+    candidate?.$metadata?.httpStatusCode === 400 ||
+    candidate?.name === 'ValidationException'
+  );
+}
+
 function isNullOrUndefined(field: { value: string | null }): string | null {
   return field.value === null ? null : String(field.value).trim();
 }
@@ -33,6 +86,7 @@ export class BedrockService extends IBedrockService {
   private readonly logger = new Logger(BedrockService.name);
   private readonly bedrockClient: BedrockRuntimeClient;
   private readonly modelId: string;
+  private readonly modelFamily: BedrockModelFamily;
 
   constructor(private readonly configService: ConfigService) {
     super();
@@ -55,7 +109,10 @@ export class BedrockService extends IBedrockService {
     this.bedrockClient = new BedrockRuntimeClient(clientConfig);
     this.modelId =
       this.configService.get<string>('aws.bedrock.modelId') ||
-      'anthropic.claude-3-sonnet-20240229-v1:0';
+      'global.amazon.nova-2-lite-v1:0';
+    validateBedrockModelId(this.modelId);
+    this.modelFamily = getBedrockModelFamily(this.modelId);
+    this.logger.log(`Configured Bedrock model family: ${this.modelFamily}`);
   }
 
   /**
@@ -339,17 +396,22 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
    * Internal method to invoke Bedrock model and parse JSON.
    */
   private async _invokeModel(prompt: string): Promise<any> {
-    const payload = {
-      anthropic_version: 'bedrock-2023-05-31',
-      max_tokens: 1000,
-      messages: [
-        {
-          role: 'user',
-          content: [{ type: 'text', text: prompt }],
-        },
-      ],
-      temperature: 0,
-    };
+    const payload = this.modelFamily === 'nova'
+      ? {
+          messages: [{ role: 'user', content: [{ text: prompt }] }],
+          inferenceConfig: { maxTokens: 1000, temperature: 0 },
+        }
+      : {
+          anthropic_version: 'bedrock-2023-05-31',
+          max_tokens: 1000,
+          messages: [
+            {
+              role: 'user',
+              content: [{ type: 'text', text: prompt }],
+            },
+          ],
+          temperature: 0,
+        };
 
     const command = new InvokeModelCommand({
       modelId: this.modelId,
@@ -362,7 +424,14 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     const responseBody = new TextDecoder().decode(response.body);
     const parsedBody = JSON.parse(responseBody);
 
-    const textContent = parsedBody.content?.[0]?.text || '';
+    const textContent = this.modelFamily === 'nova'
+      ? parsedBody.output?.message?.content?.find((content: { text?: string }) => content.text)?.text || ''
+      : parsedBody.content?.[0]?.text || '';
+
+    if (!textContent) {
+      throw new Error(`Bedrock ${this.modelFamily} response did not contain text content`);
+    }
+
     return extractJsonFromText(textContent);
   }
 }

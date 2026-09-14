@@ -1,13 +1,20 @@
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
-import { BedrockService, extractJsonFromText } from '../bedrock.service.js';
+import {
+  BedrockService,
+  extractJsonFromText,
+  getBedrockModelFamily,
+  isBedrockInferenceProfile,
+  validateBedrockModelId,
+} from '../bedrock.service.js';
 
 jest.mock('@aws-sdk/client-bedrock-runtime');
 
 describe('BedrockService', () => {
   let service: BedrockService;
   let mockBedrockClientSend: jest.Mock;
+  let configuredModelId = 'anthropic.claude-3-sonnet-20240229-v1:0';
 
   const mockConfigService = {
     get: jest.fn((key: string) => {
@@ -15,13 +22,14 @@ describe('BedrockService', () => {
         'aws.region': 'ap-southeast-1',
         'aws.accessKeyId': 'test-key',
         'aws.secretAccessKey': 'test-secret',
-        'aws.bedrock.modelId': 'anthropic.claude-3-sonnet-20240229-v1:0',
+        'aws.bedrock.modelId': configuredModelId,
       };
       return config[key];
     }),
   };
 
   beforeEach(async () => {
+    configuredModelId = 'anthropic.claude-3-sonnet-20240229-v1:0';
     mockBedrockClientSend = jest.fn();
     (BedrockRuntimeClient as jest.Mock).mockImplementation(() => ({
       send: mockBedrockClientSend,
@@ -75,6 +83,39 @@ describe('BedrockService', () => {
         confidence: 0.95,
       });
       expect(mockBedrockClientSend).toHaveBeenCalledWith(expect.any(InvokeModelCommand));
+    });
+
+    it('uses the Nova request schema and parses the Nova response schema', async () => {
+      configuredModelId = 'global.amazon.nova-2-lite-v1:0';
+      service = new BedrockService(mockConfigService as unknown as ConfigService);
+      const novaResponse = {
+        output: {
+          message: {
+            content: [
+              {
+                text: JSON.stringify({
+                  requirementName: 'Tax Declaration',
+                  confidence: 0.91,
+                }),
+              },
+            ],
+          },
+        },
+      };
+
+      mockBedrockClientSend.mockResolvedValueOnce({
+        body: new TextEncoder().encode(JSON.stringify(novaResponse)),
+      });
+
+      const result = await service.classifyDocument('TAX DECLARATION', ['Tax Declaration']);
+      const commandArgs = (InvokeModelCommand as unknown as jest.Mock).mock.calls.at(-1)?.[0];
+      const payload = JSON.parse(commandArgs.body);
+
+      expect(result).toEqual({ requirementName: 'Tax Declaration', confidence: 0.91 });
+      expect(payload.messages[0].content[0]).toEqual({ text: expect.any(String) });
+      expect(payload.messages[0].content[0]).not.toHaveProperty('type');
+      expect(payload.inferenceConfig).toEqual({ maxTokens: 1000, temperature: 0 });
+      expect(payload).not.toHaveProperty('anthropic_version');
     });
 
     it('should handle markdown wrapped JSON responses', async () => {
@@ -183,6 +224,40 @@ describe('BedrockService', () => {
 
       expect(result?.requirementName).toBe(
         'Deed of Absolute Sale (notarized) (consularized/apostilled if executed abroad)',
+      );
+    });
+  });
+
+  describe('model configuration', () => {
+    it('identifies supported model families', () => {
+      expect(getBedrockModelFamily('global.amazon.nova-2-lite-v1:0')).toBe('nova');
+      expect(getBedrockModelFamily('anthropic.claude-3-sonnet-20240229-v1:0')).toBe('claude');
+    });
+
+    it('recognizes inference-profile IDs and ARNs', () => {
+      expect(isBedrockInferenceProfile('global.amazon.nova-2-lite-v1:0')).toBe(true);
+      expect(
+        isBedrockInferenceProfile(
+          'arn:aws:bedrock:ap-southeast-1:123456789012:inference-profile/app-profile',
+        ),
+      ).toBe(true);
+      expect(isBedrockInferenceProfile('amazon.nova-2-lite-v1:0')).toBe(false);
+    });
+
+    it('rejects bare Nova 2 Lite model IDs', () => {
+      expect(() => validateBedrockModelId('amazon.nova-2-lite-v1:0')).toThrow(
+        'global.amazon.nova-2-lite-v1:0',
+      );
+      expect(() =>
+        validateBedrockModelId(
+          'arn:aws:bedrock:ap-southeast-1:123456789012:inference-profile/app-profile',
+        ),
+      ).not.toThrow();
+    });
+
+    it('rejects unsupported model families', () => {
+      expect(() => getBedrockModelFamily('cohere.command-text-v14')).toThrow(
+        'Supported model families',
       );
     });
   });

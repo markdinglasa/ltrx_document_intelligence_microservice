@@ -389,6 +389,36 @@ describe('ClassificationService', () => {
       expect(groups[0].requirementName).toBe('Deed of Absolute Sale');
       expect(groups[0].pages).toEqual([1, 2]);
     });
+
+    it('does not retry page-by-page after a deterministic Bedrock validation error', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_DOAS,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      const validationError = Object.assign(new Error('Malformed input request'), {
+        name: 'ValidationException',
+        $metadata: { httpStatusCode: 400 },
+      });
+      mockBedrockService.classifyMultiPageDocument.mockRejectedValueOnce(validationError);
+
+      const pageTexts = [
+        { pageNumber: 1, text: 'DEED OF ABSOLUTE SALE' },
+        { pageNumber: 2, text: 'ACKNOWLEDGMENT' },
+      ];
+
+      await expect(
+        service.classifyMultiPageDocument(pageTexts, MOCK_SERVICE_ID),
+      ).rejects.toBe(validationError);
+      expect(mockBedrockService.classifyDocument).not.toHaveBeenCalled();
+    });
   });
 
   describe('isContinuationPage', () => {

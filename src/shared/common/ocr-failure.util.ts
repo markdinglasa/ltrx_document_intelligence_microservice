@@ -16,7 +16,8 @@ const permanentFailures: Record<string, OcrFailureMetadata> = {
   },
   [OCRFailureReason.CORRUPTED_FILE]: {
     reasonCode: OCRReasonCode.CORRUPTED_FILE,
-    message: 'This file appears to be damaged. Please export or download it again and re-upload it.',
+    message:
+      'This file appears to be damaged. Please export or download it again and re-upload it.',
     canReplace: true,
     canRetry: false,
   },
@@ -34,13 +35,14 @@ const permanentFailures: Record<string, OcrFailureMetadata> = {
   },
   [OCRFailureReason.UNSUPPORTED_CONTENT]: {
     reasonCode: OCRReasonCode.UNSUPPORTED_CONTENT,
-    message: 'This file type is not supported. Please upload a PDF, JPG, PNG, or TIFF file.',
+    message: 'This file type is not supported. Please upload a PDF, JPG, PNG file.',
     canReplace: true,
     canRetry: false,
   },
   [OCRFailureReason.UNREADABLE_SCAN]: {
     reasonCode: OCRReasonCode.UNREADABLE_SCAN,
-    message: 'We could not read this document clearly. Please upload a sharper scan or photo with all text visible.',
+    message:
+      'We could not read this document clearly. Please upload a sharper scan or photo with all text visible.',
     canReplace: true,
     canRetry: false,
   },
@@ -74,6 +76,8 @@ export function getOcrFailureMetadata(reason: string | null | undefined): OcrFai
   );
 }
 
-export function getOcrProcessingFailureMetadata(_technicalReason?: string | null): OcrFailureMetadata {
+export function getOcrProcessingFailureMetadata(
+  _technicalReason?: string | null,
+): OcrFailureMetadata {
   return getOcrFailureMetadata(undefined);
 }

@@ -6,6 +6,11 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { Queue } from 'bullmq';
 import { DataSource } from 'typeorm';
 import { OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
+import {
+  getBedrockModelFamily,
+  isBedrockInferenceProfile,
+  validateBedrockModelId,
+} from '../../../shared/infrastructure/aws/bedrock.service.js';
 
 export interface ServiceHealthDetail {
   status: 'up' | 'down' | 'not_configured';
@@ -155,11 +160,16 @@ export class OcrHealthService {
         };
       }
 
+      validateBedrockModelId(modelId);
+      const modelFamily = getBedrockModelFamily(modelId);
+
       return {
         status: 'up',
         configured: true,
         region: region || 'ap-southeast-1',
         modelId,
+        modelFamily,
+        isInferenceProfile: isBedrockInferenceProfile(modelId),
         message: 'AWS Bedrock client configured',
       };
     } catch (err: any) {
