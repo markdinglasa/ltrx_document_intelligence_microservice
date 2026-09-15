@@ -4,8 +4,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { Queue } from 'bullmq';
-import { OCR_MICROSERVICE_VERSION } from 'src/config/app-version.config.js';
 import { DataSource } from 'typeorm';
+import { OCR_MICROSERVICE_VERSION } from '../../../config/app-version.config.js';
 import { OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
 import {
   getBedrockModelFamily,
