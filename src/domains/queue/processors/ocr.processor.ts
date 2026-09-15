@@ -241,22 +241,29 @@ export class OcrProcessor extends WorkerHost {
         requiresManualReview?: boolean;
       } | null = null;
       let classificationResolutionMethod: string | undefined;
+      let classificationReviewReason: string | undefined;
+      let classificationReviewRequirementName: string | undefined;
 
       if (!activeRequirementId && resolvedServiceId && isValidGuid(resolvedServiceId)) {
         const classification = await this.classificationService.classifyDocument(
           ocrResult.text,
           resolvedServiceId,
+          { ocrConfidence: Number(ocrResult.confidence || 0) },
         );
         classificationResolutionMethod = classification?.resolutionMethod;
-        if (classification?.requirementId && isValidGuid(classification.requirementId)) {
-          activeRequirementId = sanitizeGuid(classification.requirementId);
-          requirementName = classification.requirementName;
+        classificationReviewReason = classification?.reviewReason;
+        classificationReviewRequirementName = classification?.requirementName;
+        if (classification) {
           classificationAuditInfo = {
             confidence: classification.confidence,
             confidenceTier: classification.confidenceTier,
             resolutionMethod: classification.resolutionMethod,
             requiresManualReview: classification.requiresManualReview,
           };
+        }
+        if (classification?.requirementId && isValidGuid(classification.requirementId)) {
+          activeRequirementId = sanitizeGuid(classification.requirementId);
+          requirementName = classification.requirementName;
 
           // Update BOTH requirementId AND category to 'REQUIREMENT', plus confidence telemetry
           await this.documentRepo.update(documentId, {
@@ -264,6 +271,8 @@ export class OcrProcessor extends WorkerHost {
             category: 'REQUIREMENT',
             classificationConfidence: classification.confidence,
             classificationTier: classification.confidenceTier,
+            classificationReviewStatus: 'AUTO_ACCEPTED',
+            classificationReviewReason: null,
           });
 
           await this.classificationAuditService.logClassification({
@@ -292,9 +301,29 @@ export class OcrProcessor extends WorkerHost {
           ocrText: ocrResult.text.substring(0, 255),
           ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
           ocrProcessFailedReason: null,
+          classificationReviewStatus: classificationAuditInfo?.requiresManualReview
+            ? 'MANUAL_REVIEW'
+            : null,
+          classificationReviewReason: classificationReviewReason || null,
           notes: `UNCLASSIFIED_DOCUMENT: ${unclassifiedMessage}`,
           ocrProcessedDate: new Date(),
         });
+
+        if (classificationAuditInfo) {
+          await this.classificationAuditService.logClassification({
+            documentId,
+            transactionId,
+            serviceId: resolvedServiceId,
+            requirementId: null,
+            requirementName: classificationReviewRequirementName || null,
+            confidence: classificationAuditInfo.confidence,
+            confidenceTier: classificationAuditInfo.confidenceTier,
+            resolutionMethod: classificationAuditInfo.resolutionMethod,
+            wasRerouted: true,
+            rerouteReason: classificationReviewReason || 'No active requirement was resolved.',
+            requiresManualReview: true,
+          });
+        }
 
         if (!job.data.parentDocumentId) {
           await this.documentRoutingNotificationService.publish({
@@ -346,6 +375,8 @@ export class OcrProcessor extends WorkerHost {
                 ocrText: ocrResult.text.substring(0, 255),
                 ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
                 ocrProcessFailedReason: decision.message,
+                classificationReviewStatus: 'MANUAL_REVIEW',
+                classificationReviewReason: decision.message,
                 notes: decision.message,
                 ocrProcessedDate: new Date(),
               });
@@ -728,6 +759,8 @@ export class OcrProcessor extends WorkerHost {
       ocrText: '',
       ocrConfidence: 0,
       ocrProcessFailedReason: failureReason,
+      classificationReviewStatus: 'UNREADABLE',
+      classificationReviewReason: failureReason,
       notes: 'OCR - Needs Replacement',
       ocrProcessedDate: new Date(),
     });

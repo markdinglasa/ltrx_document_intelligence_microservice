@@ -13,6 +13,9 @@ export interface ClassificationResult {
   confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
   resolutionMethod?: ClassificationResolutionMethod | string;
   requiresManualReview?: boolean;
+  reviewReason?: string;
+  qualityScore?: number;
+  evidenceScore?: number;
 }
 
 export interface MultiPageClassificationGroup {
@@ -23,6 +26,9 @@ export interface MultiPageClassificationGroup {
   confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
   resolutionMethod?: ClassificationResolutionMethod | string;
   requiresManualReview?: boolean;
+  reviewReason?: string;
+  qualityScore?: number;
+  evidenceScore?: number;
 }
 
 export interface ClassificationContext {
@@ -30,6 +36,7 @@ export interface ClassificationContext {
   sellerName?: string;
   applicantName?: string;
   transactionNumber?: string;
+  ocrConfidence?: number;
 }
 
 export interface RequirementCandidate {

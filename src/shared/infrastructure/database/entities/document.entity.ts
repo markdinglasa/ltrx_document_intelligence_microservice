@@ -75,6 +75,12 @@ export default class DocumentEntity extends LineEntity {
   @Column({ name: 'ClassificationTier', type: 'varchar', length: 10, nullable: true })
   classificationTier?: 'HIGH' | 'MEDIUM' | 'LOW' | null;
 
+  @Column({ name: 'ClassificationReviewStatus', type: 'varchar', length: 30, nullable: true })
+  classificationReviewStatus?: 'AUTO_ACCEPTED' | 'MANUAL_REVIEW' | 'UNREADABLE' | null;
+
+  @Column({ name: 'ClassificationReviewReason', type: 'nvarchar', nullable: true })
+  classificationReviewReason?: string | null;
+
   // these fields are not extracted-fields entity as child-records
   // @Column({ name: 'OCRExtractedField', type: 'varchar', length: 255, nullable: true })
   // ocrExtractedField: string | null;

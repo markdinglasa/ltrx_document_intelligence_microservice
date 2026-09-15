@@ -215,6 +215,7 @@ export class BatchUploadProcessor extends WorkerHost {
           buyerName: buyerFullName || undefined,
           applicantName: buyerFullName || undefined,
           transactionNumber: transaction?.transactionNumber || undefined,
+          ocrConfidence: Number(ocrResult.confidence || 0),
         },
       );
 
@@ -234,6 +235,7 @@ export class BatchUploadProcessor extends WorkerHost {
         confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
         resolutionMethod?: string;
         requiresManualReview?: boolean;
+        reviewReason?: string;
       }
       const sanitizedGroups: SanitizedSplitGroup[] = [];
 
@@ -272,11 +274,12 @@ export class BatchUploadProcessor extends WorkerHost {
         sanitizedGroups.push({
           label: g.requirementName,
           pages: validGroupPages,
-          requirementId: g.requirementId,
-          confidence: g.confidence,
-          confidenceTier: g.confidenceTier,
+          requirementId: g.requiresManualReview ? null : g.requirementId,
+          confidence: g.requiresManualReview ? Math.min(g.confidence, 0.59) : g.confidence,
+          confidenceTier: g.requiresManualReview ? 'LOW' : g.confidenceTier,
           resolutionMethod: g.resolutionMethod,
           requiresManualReview: g.requiresManualReview,
+          reviewReason: g.reviewReason,
         });
       }
 
@@ -373,8 +376,11 @@ export class BatchUploadProcessor extends WorkerHost {
         let finalCategory = groupInfo.requirementId ? 'REQUIREMENT' : 'OTHER_FILES';
         let finalRequirementId: string | null = groupInfo.requirementId || null;
         let notes: string | null = null;
-        let wasRerouted = false;
-        let rerouteReason: string | null = null;
+        let wasRerouted = Boolean(groupInfo.requiresManualReview);
+        let rerouteReason: string | null = groupInfo.reviewReason || null;
+        if (groupInfo.requiresManualReview) {
+          notes = rerouteReason || 'Classification requires manual review.';
+        }
 
         // Validation for Direct Uploads
         if ((job.data as unknown as { requirementId?: string })?.requirementId) {
@@ -437,6 +443,12 @@ export class BatchUploadProcessor extends WorkerHost {
             ocrConfidence: 0,
             classificationConfidence: groupInfo.confidence,
             classificationTier: groupInfo.confidenceTier,
+            classificationReviewStatus: groupInfo.requiresManualReview
+              ? 'MANUAL_REVIEW'
+              : finalRequirementId
+                ? 'AUTO_ACCEPTED'
+                : null,
+            classificationReviewReason: rerouteReason,
             ocrProcessFailedReason: null,
             notes,
             ocrProcessedDate: new Date(),
@@ -703,6 +715,8 @@ export class BatchUploadProcessor extends WorkerHost {
       ocrText: '',
       ocrConfidence: 0,
       ocrProcessFailedReason: failureReason,
+      classificationReviewStatus: 'UNREADABLE',
+      classificationReviewReason: failureReason,
       notes: 'OCR - Needs Replacement',
       ocrProcessedDate: new Date(),
     });

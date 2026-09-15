@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
+import { assessOcrQuality } from '../../../shared/common/ocr-quality.util.js';
 import {
   BedrockService,
   isNonRetryableBedrockError,
@@ -338,16 +339,33 @@ export class ClassificationService extends IClassificationService {
           ambiguousRequirementNames,
         );
         const confidence = result.confidence || 0;
-        const confidenceTier = getConfidenceTier(confidence);
-        const requiresManualReview = confidenceTier === 'LOW';
+        const quality = assessOcrQuality(ocrText, context?.ocrConfidence);
+        const candidate = candidates.find((item) => item.id === resolution.id);
+        const evidenceScore = this.getClassificationEvidenceScore(
+          ocrText,
+          candidate?.name || result.requirementName,
+        );
+        const evidenceSufficient = evidenceScore >= 0.5;
+        const reviewReasons = [
+          ...(!quality.isReadable || quality.requiresManualReview
+            ? [quality.failureReason || 'OCR quality requires review.']
+            : []),
+          ...(!evidenceSufficient ? ['OCR text does not contain sufficient requirement evidence.'] : []),
+          ...(!resolution.id ? ['Requirement could not be resolved to an active requirement.'] : []),
+        ];
+        const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
+        const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
 
         return {
-          requirementId: resolution.id,
+          requirementId: requiresManualReview ? null : resolution.id,
           requirementName: result.requirementName,
           confidence,
           confidenceTier,
           resolutionMethod: resolution.method,
           requiresManualReview,
+          reviewReason: reviewReasons.join(' '),
+          qualityScore: quality.qualityScore,
+          evidenceScore,
         };
       }
 
@@ -356,6 +374,27 @@ export class ClassificationService extends IClassificationService {
       this.logger.error(`Error classifying document: ${error.message}`, error.stack);
       throw error;
     }
+  }
+
+  private getClassificationEvidenceScore(ocrText: string, candidateName: string): number {
+    if (matchesDocumentAlias(ocrText, candidateName)) {
+      return 1;
+    }
+
+    const textTokens = tokenizeText(ocrText);
+    const candidateTokens = tokenizeText(candidateName);
+    let matchedTokens = 0;
+    for (const token of candidateTokens) {
+      if (textTokens.has(token)) {
+        matchedTokens++;
+      }
+    }
+
+    if (matchedTokens === 0 || candidateTokens.size === 0) {
+      return 0;
+    }
+
+    return computeTokenOverlapRatio(textTokens, candidateTokens);
   }
 
   /**
@@ -449,6 +488,8 @@ export class ClassificationService extends IClassificationService {
           );
 
           if (multiPageResults && multiPageResults.length > 0) {
+            const combinedText = pageTexts.map((page) => page.text).join('\n');
+            const quality = assessOcrQuality(combinedText, context?.ocrConfidence);
             initialGroups = multiPageResults.map((res) => {
               const resolution = this.resolveRequirement(
                 res.requirementName,
@@ -457,15 +498,35 @@ export class ClassificationService extends IClassificationService {
                 ambiguousRequirementNames,
               );
               const confidence = typeof res.confidence === 'number' ? res.confidence : 0.85;
-              const confidenceTier = getConfidenceTier(confidence);
+              const candidate = candidates.find((item) => item.id === resolution.id);
+              const evidenceScore = this.getClassificationEvidenceScore(
+                combinedText,
+                candidate?.name || res.requirementName,
+              );
+              const reviewReasons = [
+                ...(!quality.isReadable || quality.requiresManualReview
+                  ? [quality.failureReason || 'OCR quality requires review.']
+                  : []),
+                ...(evidenceScore < 0.5
+                  ? ['OCR text does not contain sufficient requirement evidence.']
+                  : []),
+                ...(!resolution.id
+                  ? ['Requirement could not be resolved to an active requirement.']
+                  : []),
+              ];
+              const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
+              const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
               return {
-                requirementId: resolution.id,
+                requirementId: requiresManualReview ? null : resolution.id,
                 requirementName: res.requirementName,
                 pages: res.pages,
                 confidence,
                 confidenceTier,
                 resolutionMethod: resolution.method,
-                requiresManualReview: confidenceTier === 'LOW',
+                requiresManualReview,
+                reviewReason: reviewReasons.join(' '),
+                qualityScore: quality.qualityScore,
+                evidenceScore,
               };
             });
           }

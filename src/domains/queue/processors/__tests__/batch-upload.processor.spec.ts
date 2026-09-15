@@ -309,6 +309,7 @@ describe('BatchUploadProcessor', () => {
           buyerName: 'Juan Dela Cruz',
           applicantName: 'Juan Dela Cruz',
           transactionNumber: 'TXN-100',
+          ocrConfidence: 95,
         },
       );
       expect(mockPdfSplitterService.splitByPages).toHaveBeenCalled();

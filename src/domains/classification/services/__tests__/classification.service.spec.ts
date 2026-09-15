@@ -60,6 +60,65 @@ describe('ClassificationService', () => {
   });
 
   describe('classifyDocument', () => {
+    it('does not assign a requirement to the unreadable scan fixture', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_RECEIPT,
+            requirementCode: 'RPT',
+            name: 'Latest Real Property Tax Receipts',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Latest Real Property Tax Receipts',
+        confidence: 1,
+      });
+
+      const result = await service.classifyDocument(
+        '[NEGATIVE TEST FILE - SIMULATED UNREADABLE SCAN]\n01101001\n01110010\n00100000\n01110100\n01101000\n01101001',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 89.78 },
+      );
+
+      expect(result?.requirementId).toBeNull();
+      expect(result?.requiresManualReview).toBe(true);
+      expect(result?.confidenceTier).toBe('LOW');
+      expect(result?.reviewReason).toContain('explicit unreadable-scan markers');
+    });
+
+    it('does not assign a requirement when OCR has insufficient evidence for the model suggestion', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_RECEIPT,
+            requirementCode: 'RPT',
+            name: 'Latest Real Property Tax Receipts',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Latest Real Property Tax Receipts',
+        confidence: 0.99,
+      });
+
+      const result = await service.classifyDocument(
+        'This text contains no document identifiers or requirement terms.',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95 },
+      );
+
+      expect(result?.requirementId).toBeNull();
+      expect(result?.requiresManualReview).toBe(true);
+      expect(result?.reviewReason).toContain('sufficient requirement evidence');
+    });
+
     it('should fetch candidates from ServiceChecklistEntity with prompt guidelines and classify text', async () => {
       mockServiceChecklistRepo.find.mockResolvedValueOnce([
         {
@@ -102,6 +161,9 @@ describe('ClassificationService', () => {
         confidenceTier: 'HIGH',
         resolutionMethod: 'EXACT_MATCH',
         requiresManualReview: false,
+        reviewReason: '',
+        qualityScore: 1,
+        evidenceScore: 0.75,
       });
 
       expect(mockBedrockService.classifyDocument).toHaveBeenCalledWith(
@@ -143,7 +205,11 @@ describe('ClassificationService', () => {
       });
 
       const context = { buyerName: 'Juan Dela Cruz', sellerName: 'Maria Santos' };
-      const result = await service.classifyDocument('PASSPORT: Juan Dela Cruz...', MOCK_SERVICE_ID, context);
+      const result = await service.classifyDocument(
+        '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer: Juan Dela Cruz',
+        MOCK_SERVICE_ID,
+        context,
+      );
 
       expect(result?.requirementId).toBe(mockBuyerId);
       expect(mockBedrockService.classifyDocument).toHaveBeenCalledWith(
@@ -170,7 +236,10 @@ describe('ClassificationService', () => {
         confidence: 0.95,
       });
 
-      const result = await service.classifyDocument('DEED...', MOCK_SERVICE_ID);
+      const result = await service.classifyDocument(
+        'This document is a Deed of Absolute Sale signed by the parties.',
+        MOCK_SERVICE_ID,
+      );
       expect(result?.requirementId).toBe(MOCK_REQ_ID_1);
     });
 
@@ -191,7 +260,10 @@ describe('ClassificationService', () => {
         confidence: 0.95,
       });
 
-      const result = await service.classifyDocument('DEED...', MOCK_SERVICE_ID);
+      const result = await service.classifyDocument(
+        'This document is a Deed of Absolute Sale signed by the parties.',
+        MOCK_SERVICE_ID,
+      );
       expect(result?.requirementId).toBe(MOCK_REQ_ID_1);
     });
 
@@ -251,7 +323,7 @@ describe('ClassificationService', () => {
       const groups = await service.classifyMultiPageDocument(pageTexts, MOCK_SERVICE_ID);
 
       expect(groups).toHaveLength(2);
-      expect(groups[0]).toEqual({
+      expect(groups[0]).toEqual(expect.objectContaining({
         requirementId: MOCK_REQ_DOAS,
         requirementName: 'Deed of Absolute Sale',
         pages: [1, 2],
@@ -259,8 +331,8 @@ describe('ClassificationService', () => {
         confidenceTier: 'HIGH',
         resolutionMethod: 'EXACT_MATCH',
         requiresManualReview: false,
-      });
-      expect(groups[1]).toEqual({
+      }));
+      expect(groups[1]).toEqual(expect.objectContaining({
         requirementId: MOCK_REQ_RECEIPT,
         requirementName: 'Official Receipt',
         pages: [3],
@@ -268,7 +340,7 @@ describe('ClassificationService', () => {
         confidenceTier: 'HIGH',
         resolutionMethod: 'EXACT_MATCH',
         requiresManualReview: false,
-      });
+      }));
     });
 
     it('should consolidate multiple groups of the same requirement into one multi-page group', async () => {
@@ -292,8 +364,8 @@ describe('ClassificationService', () => {
       ]);
 
       const pageTexts = [
-        { pageNumber: 1, text: 'Page 1' },
-        { pageNumber: 2, text: 'Page 2' },
+        { pageNumber: 1, text: 'Deed of Absolute Sale page 1' },
+        { pageNumber: 2, text: 'Deed of Absolute Sale continuation page 2' },
       ];
 
       const groups = await service.classifyMultiPageDocument(pageTexts, MOCK_SERVICE_ID);
@@ -336,9 +408,9 @@ describe('ClassificationService', () => {
 
       const groups = await service.classifyMultiPageDocument(
         [
-          { pageNumber: 1, text: 'Deed' },
-          { pageNumber: 2, text: 'Receipt' },
-          { pageNumber: 3, text: 'Deed again' },
+          { pageNumber: 1, text: 'Deed of Absolute Sale' },
+          { pageNumber: 2, text: 'Official Receipt' },
+          { pageNumber: 3, text: 'Deed of Absolute Sale continuation' },
         ],
         MOCK_SERVICE_ID,
       );
