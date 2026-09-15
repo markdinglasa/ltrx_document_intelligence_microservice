@@ -4,6 +4,7 @@ import { BedrockService } from '../../../../shared/infrastructure/aws/bedrock.se
 import ExtractedFieldEntity from '../../../../shared/infrastructure/database/entities/extracted-field.entity.js';
 import RequirementMappingEntity from '../../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
 import RequirementEntity from '../../../../shared/infrastructure/database/entities/requirement.entity.js';
+import ServiceChecklistEntity from '../../../../shared/infrastructure/database/entities/service-checklist.entity.js';
 import { ExtractionService } from '../extraction.service.js';
 
 describe('ExtractionService', () => {
@@ -12,6 +13,7 @@ describe('ExtractionService', () => {
   let mockExtractedFieldRepo: any;
   let mockReqMappingRepo: any;
   let mockReqRepo: any;
+  let mockChecklistRepo: any;
 
   const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
   const MOCK_SERVICE_ID = '825585DE-714C-41DC-A8A7-7E3513F8F20E';
@@ -31,6 +33,9 @@ describe('ExtractionService', () => {
       find: jest.fn().mockResolvedValue([]),
       count: jest.fn(),
     };
+    mockExtractedFieldRepo.manager = {
+      transaction: jest.fn(async (callback: (manager: any) => Promise<any>) => callback(mockExtractedFieldRepo)),
+    };
 
     mockReqMappingRepo = {
       find: jest.fn(),
@@ -41,6 +46,10 @@ describe('ExtractionService', () => {
       findOne: jest.fn().mockResolvedValue(null),
     };
 
+    mockChecklistRepo = {
+      findOne: jest.fn(),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ExtractionService,
@@ -48,6 +57,7 @@ describe('ExtractionService', () => {
         { provide: getRepositoryToken(ExtractedFieldEntity), useValue: mockExtractedFieldRepo },
         { provide: getRepositoryToken(RequirementMappingEntity), useValue: mockReqMappingRepo },
         { provide: getRepositoryToken(RequirementEntity), useValue: mockReqRepo },
+        { provide: getRepositoryToken(ServiceChecklistEntity), useValue: mockChecklistRepo },
       ],
     }).compile();
 
@@ -66,25 +76,43 @@ describe('ExtractionService', () => {
     it('should query target field names, resolve isOptional from target requirements and call Bedrock', async () => {
       mockReqMappingRepo.find.mockResolvedValueOnce([
         {
+          sourceFieldName: 'Title No.',
           targetFieldName: 'Title No.',
           targetRequirementId: MOCK_TARGET_REQ_1,
           priority: 1,
           serviceId: MOCK_SERVICE_ID,
         },
         {
+          sourceFieldName: "Buyer's Name",
           targetFieldName: "Buyer's Name",
           targetRequirementId: MOCK_TARGET_REQ_2,
           priority: 1,
           serviceId: null,
         },
-        { targetFieldName: 'Unit No./PBL', targetRequirementId: MOCK_TARGET_REQ_3 },
+        {
+          sourceFieldName: 'Unit No./PBL',
+          targetFieldName: 'Unit No./PBL',
+          targetRequirementId: MOCK_TARGET_REQ_3,
+        },
       ]);
 
       mockReqRepo.find.mockResolvedValueOnce([
-        { id: MOCK_TARGET_REQ_1, isOptional: false, placeholder: 'Certificate title number' },
-        { id: MOCK_TARGET_REQ_2, isOptional: false, placeholder: null },
-        { id: MOCK_TARGET_REQ_3, isOptional: true },
+        { id: MOCK_TARGET_REQ_1, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: 'Certificate title number' },
+        { id: MOCK_TARGET_REQ_2, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: null },
+        { id: MOCK_TARGET_REQ_3, type: 'INFORMATION', isActive: true, isOptional: true },
       ]);
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: MOCK_REQ_DOAS,
+        type: 'DOCUMENT',
+        isActive: true,
+        deletedDate: null,
+      });
+      mockChecklistRepo.findOne.mockResolvedValueOnce({
+        serviceId: MOCK_SERVICE_ID,
+        requirementId: MOCK_REQ_DOAS,
+        isActive: true,
+        deletedDate: null,
+      });
 
       mockBedrockService.extractFields.mockResolvedValueOnce([
         { field: 'Title No.', value: 'T-98765', confidence: 0.99 },
@@ -146,10 +174,22 @@ describe('ExtractionService', () => {
         },
       ]);
       mockReqRepo.find.mockResolvedValueOnce([
-        { id: MOCK_TARGET_REQ_1, isOptional: false, placeholder: 'Global owner' },
-        { id: MOCK_TARGET_REQ_2, isOptional: false, placeholder: 'Service owner' },
-        { id: MOCK_TARGET_REQ_3, isOptional: true, placeholder: '   ' },
+        { id: MOCK_TARGET_REQ_1, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: 'Global owner' },
+        { id: MOCK_TARGET_REQ_2, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: 'Service owner' },
+        { id: MOCK_TARGET_REQ_3, type: 'INFORMATION', isActive: true, isOptional: true, placeholder: '   ' },
       ]);
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: MOCK_REQ_DOAS,
+        type: 'DOCUMENT',
+        isActive: true,
+        deletedDate: null,
+      });
+      mockChecklistRepo.findOne.mockResolvedValueOnce({
+        serviceId: MOCK_SERVICE_ID,
+        requirementId: MOCK_REQ_DOAS,
+        isActive: true,
+        deletedDate: null,
+      });
       mockBedrockService.extractFields.mockResolvedValueOnce([
         { field: 'Owner Name', value: 'Juan Dela Cruz', confidence: 0.9 },
       ]);
@@ -167,7 +207,7 @@ describe('ExtractionService', () => {
       ]);
     });
 
-    it('should fall back to default requirement fields when no database mappings are configured', async () => {
+    it('should not extract when no database mappings are configured', async () => {
       mockReqMappingRepo.find.mockResolvedValueOnce([]);
       mockReqRepo.findOne.mockResolvedValueOnce({
         id: MOCK_REQ_DOAS,
@@ -175,25 +215,80 @@ describe('ExtractionService', () => {
         name: 'CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title',
         placeholder: null,
       });
+      mockChecklistRepo.findOne.mockResolvedValueOnce({
+        serviceId: MOCK_SERVICE_ID,
+        requirementId: MOCK_REQ_DOAS,
+        isActive: true,
+        deletedDate: null,
+      });
+
+      const result = await service.extractFields('CERTIFICATE OF TITLE...', MOCK_REQ_DOAS, MOCK_SERVICE_ID);
+
+      expect(mockBedrockService.extractFields).not.toHaveBeenCalled();
+      expect(result).toEqual([]);
+    });
+
+    it('requires checklist membership and filters unknown or duplicate Bedrock fields', async () => {
+      mockReqMappingRepo.find.mockResolvedValueOnce([
+        {
+          id: 'BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB',
+          sourceFieldName: 'Title No.',
+          targetFieldName: 'Title No.',
+          targetRequirementId: MOCK_TARGET_REQ_1,
+          priority: 1,
+          serviceId: MOCK_SERVICE_ID,
+        },
+      ]);
+      mockReqRepo.findOne.mockResolvedValueOnce({ id: MOCK_REQ_DOAS, type: 'DOCUMENT', isActive: true });
+      mockChecklistRepo.findOne.mockResolvedValueOnce({ isActive: true });
+      mockReqRepo.find.mockResolvedValueOnce([
+        { id: MOCK_TARGET_REQ_1, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: 'Title number' },
+      ]);
       mockBedrockService.extractFields.mockResolvedValueOnce([
-        { field: 'Title No.', value: '123-45678', confidence: 0.98 },
-        { field: 'RD Location', value: 'Quezon City', confidence: 0.92 },
+        { field: 'Title No.', value: 'T-1', confidence: 0.9 },
+        { field: 'title no.', value: 'T-2', confidence: 0.8 },
+        { field: 'Invented Field', value: 'hallucinated', confidence: 0.99 },
       ]);
 
-      const result = await service.extractFields('CERTIFICATE OF TITLE...', MOCK_REQ_DOAS, null);
+      const result = await service.extractFields('TITLE', MOCK_REQ_DOAS, MOCK_SERVICE_ID);
 
-      expect(mockBedrockService.extractFields).toHaveBeenCalledWith(
-        'CERTIFICATE OF TITLE...',
-        expect.arrayContaining(['Title No.', 'RD Location']),
-      );
-      expect(result).toHaveLength(2);
-      expect(result[0]).toEqual({
-        field: 'Title No.',
-        value: '123-45678',
-        confidence: 0.98,
-        placeholder: 'Title No.',
-        isOptional: false,
-      });
+      expect(result).toEqual([
+        {
+          field: 'Title No.',
+          value: 'T-1',
+          confidence: 0.9,
+          isOptional: false,
+          placeholder: 'Title number',
+        },
+      ]);
+    });
+
+    it('rejects mappings whose target is not an active information requirement', async () => {
+      mockReqMappingRepo.find.mockResolvedValueOnce([
+        {
+          sourceFieldName: 'Owner Name',
+          targetFieldName: 'Owner Name',
+          targetRequirementId: MOCK_TARGET_REQ_1,
+          serviceId: MOCK_SERVICE_ID,
+        },
+      ]);
+      mockReqRepo.findOne.mockResolvedValueOnce({ id: MOCK_REQ_DOAS, type: 'DOCUMENT', isActive: true });
+      mockChecklistRepo.findOne.mockResolvedValueOnce({ isActive: true });
+      mockReqRepo.find.mockResolvedValueOnce([
+        { id: MOCK_TARGET_REQ_1, type: 'DOCUMENT', isActive: true, isOptional: false },
+      ]);
+
+      const result = await service.extractFields('OWNER', MOCK_REQ_DOAS, MOCK_SERVICE_ID);
+
+      expect(result).toEqual([]);
+      expect(mockBedrockService.extractFields).not.toHaveBeenCalled();
+    });
+
+    it('requires a service id for extraction', async () => {
+      const result = await service.extractFields('text', MOCK_REQ_DOAS, null);
+
+      expect(result).toEqual([]);
+      expect(mockReqMappingRepo.find).not.toHaveBeenCalled();
     });
 
     it('should return empty array when requirementId or serviceId is invalid GUID', async () => {
@@ -278,6 +373,27 @@ describe('ExtractionService', () => {
       // New field should be saved
       expect(saved).toHaveLength(1);
       expect(saved[0].value).toBe('New-Value');
+    });
+
+    it('deduplicates incoming fields and preserves an existing user-modified canonical field', async () => {
+      const userField = {
+        id: 'f-user-1',
+        documentId: MOCK_DOC_ID,
+        field: 'Title No.',
+        value: 'User-Value',
+        isUserModified: true,
+        deletedDate: null,
+      };
+      mockExtractedFieldRepo.find.mockResolvedValueOnce([userField]);
+
+      const saved = await service.saveExtractedFields(MOCK_DOC_ID, [
+        { field: 'Title No.', value: 'OCR-1', confidence: 0.9 },
+        { field: ' title no. ', value: 'OCR-2', confidence: 0.8 },
+      ]);
+
+      expect(saved).toEqual([userField]);
+      expect(mockExtractedFieldRepo.create).not.toHaveBeenCalled();
+      expect(mockExtractedFieldRepo.save).not.toHaveBeenCalled();
     });
   });
 
