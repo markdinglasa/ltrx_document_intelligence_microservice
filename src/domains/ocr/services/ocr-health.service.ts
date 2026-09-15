@@ -4,6 +4,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { Queue } from 'bullmq';
+import { OCR_MICROSERVICE_VERSION } from 'src/config/app-version.config.js';
 import { DataSource } from 'typeorm';
 import { OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
 import {
@@ -28,6 +29,7 @@ export interface OcrHealthStatusResponse {
     bedrock: ServiceHealthDetail;
     database: ServiceHealthDetail;
     queue: ServiceHealthDetail;
+    version: string;
   };
 }
 
@@ -77,6 +79,7 @@ export class OcrHealthService {
         bedrock,
         database,
         queue,
+        version: OCR_MICROSERVICE_VERSION,
       },
     };
 
