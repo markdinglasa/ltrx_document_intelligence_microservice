@@ -142,7 +142,9 @@ export class OcrHealthService {
       const secretAccessKey =
         this.configService.get<string>('aws.secretAccessKey') || process.env.AWS_SECRET_ACCESS_KEY;
       const modelId =
-        this.configService.get<string>('aws.bedrock.modelId') || process.env.AWS_BEDROCK_MODEL_ID;
+        this.configService.get<string>('aws.bedrock.modelId') ||
+        process.env.BEDROCK_MODEL_ID ||
+        process.env.AWS_BEDROCK_MODEL_ID;
 
       if (!accessKeyId || !secretAccessKey) {
         return {
