@@ -1,8 +1,7 @@
+import { getQueueToken } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getDataSourceToken } from '@nestjs/typeorm';
-import { getQueueToken } from '@nestjs/bullmq';
-import { DataSource } from 'typeorm';
 import { OCR_PROCESSING_QUEUE } from '../../../../shared/common/ocr-enums.js';
 import { OcrHealthService } from '../ocr-health.service.js';
 
@@ -93,6 +92,7 @@ describe('OcrHealthService', () => {
         return 'test-val';
       });
       delete process.env.AWS_BEDROCK_MODEL_ID;
+      delete process.env.BEDROCK_MODEL_ID;
 
       const status = await service.checkStatus(true);
 
