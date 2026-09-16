@@ -20,6 +20,8 @@ import {
 import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
 import {
   ClassificationContext,
+  ClassificationEvidenceCategory,
+  ClassificationReviewReason,
   ClassificationResolutionMethod,
   ClassificationResult,
   IClassificationService,
@@ -341,17 +343,25 @@ export class ClassificationService extends IClassificationService {
         const confidence = result.confidence || 0;
         const quality = assessOcrQuality(ocrText, context?.ocrConfidence);
         const candidate = candidates.find((item) => item.id === resolution.id);
-        const evidenceScore = this.getClassificationEvidenceScore(
+        const evidence = this.getClassificationEvidence(
           ocrText,
           candidate?.name || result.requirementName,
         );
-        const evidenceSufficient = evidenceScore >= 0.5;
+        const evidenceSufficient = evidence.score >= 0.5;
+        const partyReviewReason = this.getGovernmentIdPartyReviewReason(
+          ocrText,
+          candidate,
+          candidates,
+          context,
+        );
         const reviewReasons = [
           ...(!quality.isReadable || quality.requiresManualReview
-            ? [quality.failureReason || 'OCR quality requires review.']
+            ? [ClassificationReviewReason.LOW_OCR_QUALITY]
             : []),
-          ...(!evidenceSufficient ? ['OCR text does not contain sufficient requirement evidence.'] : []),
-          ...(!resolution.id ? ['Requirement could not be resolved to an active requirement.'] : []),
+          ...(!evidenceSufficient ? [ClassificationReviewReason.WEAK_ID_EVIDENCE] : []),
+          ...(partyReviewReason ? [partyReviewReason] : []),
+          ...(!resolution.id ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
+          ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
         ];
         const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
         const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
@@ -363,9 +373,10 @@ export class ClassificationService extends IClassificationService {
           confidenceTier,
           resolutionMethod: resolution.method,
           requiresManualReview,
-          reviewReason: reviewReasons.join(' '),
+          reviewReason: reviewReasons.join(','),
           qualityScore: quality.qualityScore,
-          evidenceScore,
+          evidenceScore: evidence.score,
+          evidenceCategory: evidence.category,
         };
       }
 
@@ -376,9 +387,17 @@ export class ClassificationService extends IClassificationService {
     }
   }
 
-  private getClassificationEvidenceScore(ocrText: string, candidateName: string): number {
+  private getClassificationEvidence(
+    ocrText: string,
+    candidateName: string,
+  ): { score: number; category: ClassificationEvidenceCategory } {
     if (matchesDocumentAlias(ocrText, candidateName)) {
-      return 1;
+      return {
+        score: 1,
+        category: this.isGovernmentIdRequirementName(candidateName)
+          ? 'GOVERNMENT_ID'
+          : 'REQUIREMENT_TEXT',
+      };
     }
 
     const textTokens = tokenizeText(ocrText);
@@ -391,10 +410,66 @@ export class ClassificationService extends IClassificationService {
     }
 
     if (matchedTokens === 0 || candidateTokens.size === 0) {
-      return 0;
+      return { score: 0, category: 'NONE' };
     }
 
-    return computeTokenOverlapRatio(textTokens, candidateTokens);
+    return { score: computeTokenOverlapRatio(textTokens, candidateTokens), category: 'REQUIREMENT_TEXT' };
+  }
+
+  private getGovernmentIdPartyReviewReason(
+    ocrText: string,
+    candidate: RequirementCandidate | undefined,
+    candidates: RequirementCandidate[],
+    context?: ClassificationContext,
+  ): ClassificationReviewReason | undefined {
+    if (!candidate || !this.isGovernmentIdRequirement(candidate)) {
+      return undefined;
+    }
+
+    const candidateParty = this.getRequirementParty(candidate.name);
+    if (!candidateParty) {
+      return undefined;
+    }
+
+    if (candidateParty === 'SELLER') {
+      return ClassificationReviewReason.PARTY_IDENTITY_UNVERIFIED;
+    }
+
+    const expectedName = context?.buyerName || context?.applicantName;
+    if (!expectedName || !this.hasPartyNameEvidence(ocrText, expectedName)) {
+      return ClassificationReviewReason.PARTY_IDENTITY_UNVERIFIED;
+    }
+
+    return undefined;
+  }
+
+  private isGovernmentIdRequirement(candidate: RequirementCandidate): boolean {
+    const descriptor = [candidate.name, candidate.prompt, candidate.description]
+      .filter(Boolean)
+      .join(' ');
+    return this.isGovernmentIdRequirementName(descriptor);
+  }
+
+  private isGovernmentIdRequirementName(value: string): boolean {
+    return /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)|(?:id|identification).*\b(?:buyer|seller|applicant|vendor)\b/i.test(value);
+  }
+
+  private getRequirementParty(requirementName: string): 'BUYER' | 'SELLER' | null {
+    if (/\b(?:buyer|applicant)\b/i.test(requirementName)) {
+      return 'BUYER';
+    }
+    if (/\b(?:seller|vendor)\b/i.test(requirementName)) {
+      return 'SELLER';
+    }
+    return null;
+  }
+
+  private hasPartyNameEvidence(ocrText: string, expectedName: string): boolean {
+    const expectedTokens = tokenizeText(expectedName);
+    if (expectedTokens.size < 2) {
+      return false;
+    }
+    return computeTokenOverlapRatio(tokenizeText(ocrText), expectedTokens) >= 0.67;
   }
 
   /**
@@ -489,8 +564,12 @@ export class ClassificationService extends IClassificationService {
 
           if (multiPageResults && multiPageResults.length > 0) {
             const combinedText = pageTexts.map((page) => page.text).join('\n');
-            const quality = assessOcrQuality(combinedText, context?.ocrConfidence);
+            const documentQuality = assessOcrQuality(combinedText, context?.ocrConfidence);
             initialGroups = multiPageResults.map((res) => {
+              const groupText = pageTexts
+                .filter((page) => res.pages.includes(page.pageNumber))
+                .map((page) => page.text)
+                .join('\n');
               const resolution = this.resolveRequirement(
                 res.requirementName,
                 nameToIdMap,
@@ -499,20 +578,26 @@ export class ClassificationService extends IClassificationService {
               );
               const confidence = typeof res.confidence === 'number' ? res.confidence : 0.85;
               const candidate = candidates.find((item) => item.id === resolution.id);
-              const evidenceScore = this.getClassificationEvidenceScore(
-                combinedText,
+              const evidence = this.getClassificationEvidence(
+                groupText,
                 candidate?.name || res.requirementName,
               );
+              const partyReviewReason = this.getGovernmentIdPartyReviewReason(
+                groupText,
+                candidate,
+                candidates,
+                context,
+              );
               const reviewReasons = [
-                ...(!quality.isReadable || quality.requiresManualReview
-                  ? [quality.failureReason || 'OCR quality requires review.']
+                ...(!documentQuality.isReadable || documentQuality.requiresManualReview
+                  ? [ClassificationReviewReason.LOW_OCR_QUALITY]
                   : []),
-                ...(evidenceScore < 0.5
-                  ? ['OCR text does not contain sufficient requirement evidence.']
+                ...(evidence.score < 0.5
+                  ? [ClassificationReviewReason.WEAK_ID_EVIDENCE]
                   : []),
-                ...(!resolution.id
-                  ? ['Requirement could not be resolved to an active requirement.']
-                  : []),
+                ...(partyReviewReason ? [partyReviewReason] : []),
+                ...(!resolution.id ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
+                ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
               ];
               const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
               const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
@@ -524,9 +609,10 @@ export class ClassificationService extends IClassificationService {
                 confidenceTier,
                 resolutionMethod: resolution.method,
                 requiresManualReview,
-                reviewReason: reviewReasons.join(' '),
-                qualityScore: quality.qualityScore,
-                evidenceScore,
+                reviewReason: reviewReasons.join(','),
+                qualityScore: documentQuality.qualityScore,
+                evidenceScore: evidence.score,
+                evidenceCategory: evidence.category,
               };
             });
           }

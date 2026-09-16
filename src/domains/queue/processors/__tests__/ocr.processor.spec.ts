@@ -24,6 +24,7 @@ import { RequirementDocumentGuardService } from '../../../validation/services/re
 import { OcrProcessor } from '../ocr.processor.js';
 import { DocumentRoutingNotificationService } from '../../services/document-routing-notification.service.js';
 import { ParentOcrCompletionService } from '../../services/parent-ocr-completion.service.js';
+import { DocumentImagePreprocessorService } from '../../../ocr/services/document-image-preprocessor.service.js';
 
 describe('OcrProcessor', () => {
   let processor: OcrProcessor;
@@ -43,6 +44,7 @@ describe('OcrProcessor', () => {
   let mockParentOcrCompletionService: any;
   let mockRequirementDocumentGuardService: any;
   let mockDocumentRoutingNotificationService: any;
+  let mockDocumentImagePreprocessorService: any;
 
   const MOCK_DOC_ID = 'E8C6423E-F36B-1410-8D44-00E1D81F6239';
   const MOCK_TX_ID = '6A528C54-7827-48AC-AD78-5E064BEA959D';
@@ -73,6 +75,9 @@ describe('OcrProcessor', () => {
 
     mockValidationService = {
       detectUnreadableConditions: jest.fn().mockReturnValue({ isReadable: true }),
+    };
+    mockDocumentImagePreprocessorService = {
+      preprocess: jest.fn().mockResolvedValue(Buffer.from('enhanced image')),
     };
 
     mockRequirementDocumentGuardService = {
@@ -155,6 +160,7 @@ describe('OcrProcessor', () => {
         { provide: S3Service, useValue: mockS3Service },
         { provide: TextractService, useValue: mockTextractService },
         { provide: ValidationService, useValue: mockValidationService },
+        { provide: DocumentImagePreprocessorService, useValue: mockDocumentImagePreprocessorService },
         { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: ExtractionService, useValue: mockExtractionService },
@@ -222,6 +228,55 @@ describe('OcrProcessor', () => {
           details:
             'Document "title.pdf" was processed successfully for transaction TXN-100 with a requirement of "Transfer Certificate of Title". 1 field was extracted.',
         }),
+      );
+    });
+
+    it('passes the transaction applicant name to classification for ID ownership matching', async () => {
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/doc-1.pdf',
+          fileName: 'title.pdf',
+        },
+      } as unknown as Job;
+
+      await processor.process(mockJob);
+
+      expect(mockClassificationService.classifyDocument).toHaveBeenCalledWith(
+        'TRANSFER CERTIFICATE OF TITLE No. 123456',
+        MOCK_SERVICE_ID,
+        expect.objectContaining({
+          applicantName: 'Juan Dela Cruz',
+          ocrConfidence: 98.5,
+        }),
+      );
+    });
+
+    it('sends a normalized image buffer to Textract while preserving the original upload for storage', async () => {
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/doc-1.jpg',
+          fileName: 'captured-id.jpg',
+          requirementId: MOCK_REQ_ID,
+        },
+      } as unknown as Job;
+
+      await processor.process(mockJob);
+
+      expect(mockDocumentImagePreprocessorService.preprocess).toHaveBeenCalledWith(
+        Buffer.from('sample pdf content'),
+        'captured-id.jpg',
+      );
+      expect(mockTextractService.extractText).toHaveBeenCalledWith(Buffer.from('enhanced image'));
+      expect(mockRequirementDocumentGuardService.hashContent).toHaveBeenCalledWith(
+        Buffer.from('sample pdf content'),
       );
     });
 

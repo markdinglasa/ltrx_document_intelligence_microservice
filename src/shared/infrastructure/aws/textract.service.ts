@@ -164,6 +164,57 @@ export class TextractService extends ITextractService {
   }
 
   /**
+   * Extract text from multiple image buffers, preserving page numbers.
+   */
+  async extractTextFromPages(pages: Buffer[]): Promise<ExtractionResult> {
+    this.logger.log(`Extracting text from ${pages.length} pages in memory`);
+    const pageResults = await Promise.all(
+      pages.map(async (page, index) => {
+        try {
+          const result = await this.extractText(page);
+          // Override the page number for all blocks in this result
+          const updatedBlocks = result.blocks.map(block => ({
+            ...block,
+            pageNumber: index + 1
+          }));
+          return {
+            text: result.text,
+            confidence: result.confidence,
+            blocks: updatedBlocks
+          };
+        } catch (error) {
+          this.logger.warn(`Failed to extract text from page ${index + 1}`);
+          return { text: '', confidence: 0, blocks: [] };
+        }
+      })
+    );
+
+    let fullText = '';
+    let totalConfidence = 0;
+    let blockCount = 0;
+    const allBlocks: ExtractedBlock[] = [];
+
+    for (const result of pageResults) {
+      if (result.text) {
+        fullText += (fullText ? '\n' : '') + result.text;
+      }
+      for (const block of result.blocks) {
+        allBlocks.push(block);
+        totalConfidence += block.confidence;
+        blockCount++;
+      }
+    }
+
+    const overallConfidence = blockCount > 0 ? totalConfidence / blockCount : 0;
+
+    return {
+      text: fullText,
+      confidence: overallConfidence,
+      blocks: allBlocks
+    };
+  }
+
+  /**
    * Poll Textract until asynchronous text detection job finishes.
    */
   private async _waitForTextDetection(jobId: string, maxAttempts = 60, intervalMs = 2000): Promise<void> {

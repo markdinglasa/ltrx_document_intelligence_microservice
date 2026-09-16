@@ -1,0 +1,166 @@
+import { Injectable, Logger } from '@nestjs/common';
+import * as cv from '@techstark/opencv-js';
+import sharp from 'sharp';
+import { DocumentImagePreprocessorService } from './document-image-preprocessor.service.js';
+
+export interface CardRegion {
+  buffer: Buffer;
+  metadata: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    area: number;
+    aspectRatio: number;
+    rectangularity: number;
+  };
+}
+
+export interface LayoutAnalysisResult {
+  normalizedPage: Buffer;
+  regions: CardRegion[];
+}
+
+@Injectable()
+export class IdLayoutAnalysisService {
+  private readonly logger = new Logger(IdLayoutAnalysisService.name);
+
+  constructor(private readonly preprocessor: DocumentImagePreprocessorService) {}
+
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 18 to the 15 allowed. [+11 locations]sonarqube(typescript:S3776)
+  async analyzeLayout(imageBuffer: Buffer, fileName: string): Promise<LayoutAnalysisResult> {
+    // 1. Normalize the page using the existing preprocessor first
+    const normalizedPage = await this.preprocessor.preprocess(imageBuffer, fileName);
+
+    try {
+      const image = sharp(normalizedPage);
+      const metadata = await image.metadata();
+
+      if (!metadata.width || !metadata.height) {
+        throw new Error('Invalid image dimensions');
+      }
+
+      // Convert to grayscale raw pixels for OpenCV
+      const { data, info } = await image.grayscale().raw().toBuffer({ resolveWithObject: true });
+
+      // Create OpenCV Mat
+      const mat = new cv.Mat(info.height, info.width, cv.CV_8UC1);
+      mat.data.set(data);
+
+      // Apply Canny Edge Detection
+      const edges = new cv.Mat();
+      cv.Canny(mat, edges, 50, 150, 3, false);
+
+      // Find Contours
+      const contours = new cv.MatVector();
+      const hierarchy = new cv.Mat();
+      cv.findContours(edges, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+      const regions: any[] = [];
+      const imageArea = info.width * info.height;
+
+      for (let i = 0; i < contours.size(); ++i) {
+        const contour = contours.get(i);
+        const area = cv.contourArea(contour);
+
+        // Filter out small noise (must be at least 5% of the page)
+        const minArea = imageArea * 0.05;
+        if (area < minArea) continue;
+
+        const rect = cv.boundingRect(contour);
+        // ID card aspect ratio is typically ~1.58
+        const aspectRatio = Math.max(rect.width / rect.height, rect.height / rect.width);
+        if (aspectRatio < 1.2 || aspectRatio > 2.2) continue;
+
+        // Calculate rectangularity (area of contour / area of bounding box)
+        const rectangularity = area / (rect.width * rect.height);
+        if (rectangularity < 0.7) continue;
+
+        regions.push({
+          rect,
+          area,
+          aspectRatio,
+          rectangularity,
+        });
+      }
+
+      // Sort by area descending
+      regions.sort((a, b) => b.area - a.area);
+
+      // Reject overlapping/near-duplicate regions
+      const filteredRegions: any[] = [];
+      for (const region of regions) {
+        let isOverlap = false;
+        for (const existing of filteredRegions) {
+          const overlapX = Math.max(
+            0,
+            Math.min(region.rect.x + region.rect.width, existing.rect.x + existing.rect.width) -
+              Math.max(region.rect.x, existing.rect.x),
+          );
+          const overlapY = Math.max(
+            0,
+            Math.min(region.rect.y + region.rect.height, existing.rect.y + existing.rect.height) -
+              Math.max(region.rect.y, existing.rect.y),
+          );
+          const overlapArea = overlapX * overlapY;
+          const minAreaCompare = Math.min(region.area, existing.area);
+
+          if (overlapArea / minAreaCompare > 0.3) {
+            // 30% overlap threshold
+            isOverlap = true;
+            break;
+          }
+        }
+
+        if (!isOverlap) {
+          filteredRegions.push(region);
+        }
+      }
+
+      // Clean up OpenCV mats
+      mat.delete();
+      edges.delete();
+      contours.delete();
+      hierarchy.delete();
+
+      // Extract crops using sharp
+      const crops: CardRegion[] = [];
+      for (const region of filteredRegions) {
+        const cropBuffer = await sharp(normalizedPage)
+          .extract({
+            left: region.rect.x,
+            top: region.rect.y,
+            width: region.rect.width,
+            height: region.rect.height,
+          })
+          .toBuffer();
+
+        crops.push({
+          buffer: cropBuffer,
+          metadata: {
+            x: region.rect.x,
+            y: region.rect.y,
+            width: region.rect.width,
+            height: region.rect.height,
+            area: region.area,
+            aspectRatio: region.aspectRatio,
+            rectangularity: region.rectangularity,
+          },
+        });
+      }
+
+      return {
+        normalizedPage,
+        regions: crops,
+      };
+    } catch (error: any) {
+      this.logger.warn(
+        `Layout analysis failed, falling back to basic preprocessor: ${error.message}`,
+      );
+      return {
+        normalizedPage,
+        regions: [], // No crops available
+      };
+    }
+  }
+}

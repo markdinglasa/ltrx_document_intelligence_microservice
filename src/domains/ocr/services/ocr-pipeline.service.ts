@@ -1,0 +1,141 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
+import { DocumentImagePreprocessorService } from './document-image-preprocessor.service.js';
+import { IdLayoutAnalysisService } from './id-layout-analysis.service.js';
+
+@Injectable()
+export class OcrPipelineService {
+  private readonly logger = new Logger(OcrPipelineService.name);
+
+  constructor(
+    private readonly documentImagePreprocessorService: DocumentImagePreprocessorService,
+    private readonly idLayoutAnalysisService: IdLayoutAnalysisService,
+    private readonly textractService: TextractService,
+  ) {}
+
+  async processOcrWithLayoutFallback(
+    fileBuffer: Buffer,
+    fileName: string,
+    s3Key?: string,
+  ): Promise<any> {
+    const isPdf = fileName.toLowerCase().endsWith('.pdf');
+    let pages: Buffer[] = [];
+
+    if (isPdf) {
+      try {
+        pages = await this.documentImagePreprocessorService.rasterizePdf(fileBuffer);
+      } catch (error: any) {
+        this.logger.warn(`PDF rasterization failed, falling back to basic OCR: ${error.message}`);
+        if (s3Key) {
+          const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
+          return {
+            ...fallbackResult,
+            preprocessingApplied: false,
+          };
+        }
+        // If no s3Key is provided, try sync extraction (might fail for large PDFs)
+        const fallbackResult = await this.textractService.extractText(fileBuffer);
+        return {
+          ...fallbackResult,
+          preprocessingApplied: false,
+        };
+      }
+    } else {
+      pages = [fileBuffer];
+    }
+
+    const pageResults = await Promise.all(
+      pages.map(async (page, index) => {
+        // 1. Layout Analysis
+        const layout = await this.idLayoutAnalysisService.analyzeLayout(page, fileName);
+        const preprocessingApplied = !layout.normalizedPage.equals(page);
+
+        // 2. OCR Original
+        let originalOcrResult: any = null;
+        originalOcrResult = await this.textractService.extractText(page).catch(() => null);
+
+        // 3. OCR Enhanced + Crops
+        const enhancedOcrResult = await this.textractService
+          .extractText(layout.normalizedPage)
+          .catch(() => null);
+        const cropOcrs = await Promise.all(
+          layout.regions.map((r) => this.textractService.extractText(r.buffer).catch(() => null)),
+        );
+
+        // Merge enhanced and crops
+        const mergedEnhanced = this.mergeOcrResults(enhancedOcrResult, cropOcrs.filter(Boolean));
+
+        // 4. Select best
+        if (preprocessingApplied && originalOcrResult) {
+          const originalScore = this.scoreOcrResult(originalOcrResult);
+          const enhancedScore = this.scoreOcrResult(mergedEnhanced);
+          return enhancedScore > originalScore ? mergedEnhanced : originalOcrResult;
+        }
+
+        return mergedEnhanced || originalOcrResult;
+      }),
+    );
+
+    // Merge all pages
+    const validResults = pageResults.filter(Boolean);
+    if (validResults.length === 0) {
+      throw new Error('Text extraction failed for all pages');
+    }
+
+    // Adjust page numbers and combine
+    const finalBlocks: any[] = [];
+    let fullText = '';
+    let totalConfidence = 0;
+
+    validResults.forEach((res, idx) => {
+      if (res.text) {
+        fullText += (fullText ? '\n' : '') + res.text;
+      }
+      res.blocks.forEach((block: any) => {
+        finalBlocks.push({ ...block, pageNumber: idx + 1 });
+        totalConfidence += block.confidence;
+      });
+    });
+
+    return {
+      text: fullText,
+      confidence: finalBlocks.length > 0 ? totalConfidence / finalBlocks.length : 0,
+      blocks: finalBlocks,
+      preprocessingApplied: true,
+    };
+  }
+
+  private mergeOcrResults(base: any, others: any[]): any {
+    if (!base && others.length === 0) return null;
+    if (!base) base = { text: '', confidence: 0, blocks: [] };
+
+    const lines = new Set(base.blocks.map((b: any) => b.text.trim()));
+    const allBlocks = [...base.blocks];
+    let totalConfidence = base.confidence * base.blocks.length;
+
+    for (const other of others) {
+      if (!other) continue;
+      for (const block of other.blocks) {
+        if (!lines.has(block.text.trim())) {
+          lines.add(block.text.trim());
+          allBlocks.push(block);
+          totalConfidence += block.confidence;
+        }
+      }
+    }
+
+    const fullText = Array.from(lines).join('\n');
+    const avgConfidence = allBlocks.length > 0 ? totalConfidence / allBlocks.length : 0;
+
+    return {
+      text: fullText,
+      confidence: avgConfidence,
+      blocks: allBlocks,
+    };
+  }
+
+  private scoreOcrResult(result: any): number {
+    if (!result?.text) return 0;
+    return result.confidence * result.text.length;
+  }
+}

@@ -6,6 +6,19 @@ export enum ClassificationResolutionMethod {
   UNRESOLVED = 'UNRESOLVED',
 }
 
+export enum ClassificationReviewReason {
+  LOW_OCR_QUALITY = 'LOW_OCR_QUALITY',
+  WEAK_ID_EVIDENCE = 'WEAK_ID_EVIDENCE',
+  PARTY_IDENTITY_UNVERIFIED = 'PARTY_IDENTITY_UNVERIFIED',
+  UNRESOLVED_REQUIREMENT = 'UNRESOLVED_REQUIREMENT',
+  LOW_MODEL_CONFIDENCE = 'LOW_MODEL_CONFIDENCE',
+}
+
+export type ClassificationEvidenceCategory =
+  | 'GOVERNMENT_ID'
+  | 'REQUIREMENT_TEXT'
+  | 'NONE';
+
 export interface ClassificationResult {
   requirementId: string | null;
   requirementName: string;
@@ -14,6 +27,7 @@ export interface ClassificationResult {
   resolutionMethod?: ClassificationResolutionMethod | string;
   requiresManualReview?: boolean;
   reviewReason?: string;
+  evidenceCategory?: ClassificationEvidenceCategory;
   qualityScore?: number;
   evidenceScore?: number;
 }
@@ -27,6 +41,7 @@ export interface MultiPageClassificationGroup {
   resolutionMethod?: ClassificationResolutionMethod | string;
   requiresManualReview?: boolean;
   reviewReason?: string;
+  evidenceCategory?: ClassificationEvidenceCategory;
   qualityScore?: number;
   evidenceScore?: number;
 }

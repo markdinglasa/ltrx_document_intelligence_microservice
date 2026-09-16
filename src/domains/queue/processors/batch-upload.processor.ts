@@ -26,6 +26,7 @@ import { AuditTrailService } from '../../../shared/contracts/audit-trail.service
 import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { getPermanentTextractFailureReason } from '../../../shared/infrastructure/aws/textract-error.util.js';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
+import { OcrPipelineService } from '../../ocr/services/ocr-pipeline.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import OCRRequestHistoryEntity from '../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
@@ -50,6 +51,7 @@ export class BatchUploadProcessor extends WorkerHost {
   constructor(
     private readonly s3Service: S3Service,
     private readonly textractService: TextractService,
+    private readonly ocrPipelineService: OcrPipelineService,
     private readonly classificationService: ClassificationService,
     private readonly pdfSplitterService: PdfSplitterService,
     private readonly documentConversionService: DocumentConversionService,
@@ -157,10 +159,10 @@ export class BatchUploadProcessor extends WorkerHost {
         return { success: false, reason: failureReason };
       }
 
-      // 3. Perform OCR on the (now guaranteed) PDF
+      // 3. Perform OCR on the (now guaranteed) PDF using pipeline
       let ocrResult;
       try {
-        ocrResult = await this.textractService.extractTextFromS3(s3Key);
+        ocrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(fileBuffer, fileName, s3Key);
       } catch (error: any) {
         const permanentFailureReason = getPermanentTextractFailureReason(error);
         if (permanentFailureReason) {
@@ -234,6 +236,7 @@ export class BatchUploadProcessor extends WorkerHost {
         confidence: number;
         confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
         resolutionMethod?: string;
+        evidenceCategory?: 'GOVERNMENT_ID' | 'REQUIREMENT_TEXT' | 'NONE';
         requiresManualReview?: boolean;
         reviewReason?: string;
       }
@@ -278,6 +281,7 @@ export class BatchUploadProcessor extends WorkerHost {
           confidence: g.requiresManualReview ? Math.min(g.confidence, 0.59) : g.confidence,
           confidenceTier: g.requiresManualReview ? 'LOW' : g.confidenceTier,
           resolutionMethod: g.resolutionMethod,
+          evidenceCategory: g.evidenceCategory,
           requiresManualReview: g.requiresManualReview,
           reviewReason: g.reviewReason,
         });
@@ -551,6 +555,8 @@ export class BatchUploadProcessor extends WorkerHost {
           confidence: groupInfo.confidence,
           confidenceTier: groupInfo.confidenceTier,
           resolutionMethod: groupInfo.resolutionMethod,
+          evidenceCategory: groupInfo.evidenceCategory,
+          preprocessingApplied: false,
           wasRerouted,
           rerouteReason,
           requiresManualReview: groupInfo.requiresManualReview || wasRerouted,

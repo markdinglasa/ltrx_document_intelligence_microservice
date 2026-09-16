@@ -22,4 +22,7 @@ export abstract class ITextractService {
 
   /** Analyze document for forms and tables from a buffer. */
   abstract analyzeDocument(fileBuffer: Buffer): Promise<Block[]>;
+
+  /** Extract text from multiple image buffers, assigning them page numbers sequentially. */
+  abstract extractTextFromPages(pages: Buffer[]): Promise<ExtractionResult>;
 }

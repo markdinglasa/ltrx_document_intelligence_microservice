@@ -36,6 +36,9 @@ import TransactionServiceEntity from '../../../shared/infrastructure/database/en
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
+import { DocumentImagePreprocessorService } from '../../ocr/services/document-image-preprocessor.service.js';
+import { IdLayoutAnalysisService } from '../../ocr/services/id-layout-analysis.service.js';
+import { OcrPipelineService } from '../../ocr/services/ocr-pipeline.service.js';
 import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
@@ -52,6 +55,9 @@ export class OcrProcessor extends WorkerHost {
   constructor(
     private readonly s3Service: S3Service,
     private readonly textractService: TextractService,
+    private readonly documentImagePreprocessorService: DocumentImagePreprocessorService,
+    private readonly idLayoutAnalysisService: IdLayoutAnalysisService,
+    private readonly ocrPipelineService: OcrPipelineService,
     private readonly validationService: ValidationService,
     private readonly requirementDocumentGuardService: RequirementDocumentGuardService,
     private readonly classificationService: ClassificationService,
@@ -110,6 +116,7 @@ export class OcrProcessor extends WorkerHost {
     const transaction = transactionId
       ? await this.transactionRepo.findOne({
           where: { id: transactionId, deletedDate: IsNull() },
+          relations: ['user'],
         })
       : null;
     const transactionNumber =
@@ -160,15 +167,13 @@ export class OcrProcessor extends WorkerHost {
         };
       }
 
-      // 3. Perform OCR via Textract
+      // 3. Perform OCR via Textract and Layout Analysis
       let ocrResult;
-      const isPdf = fileName.toLowerCase().endsWith('.pdf');
+      let preprocessingApplied = false;
       try {
-        if (isPdf) {
-          ocrResult = await this.textractService.extractTextFromS3(s3Key);
-        } else {
-          ocrResult = await this.textractService.extractText(fileBuffer);
-        }
+        const layoutOcrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(fileBuffer, fileName, s3Key);
+        ocrResult = layoutOcrResult;
+        preprocessingApplied = layoutOcrResult.preprocessingApplied;
       } catch (ocrError: any) {
         const permanentFailureReason = getPermanentTextractFailureReason(ocrError);
         if (permanentFailureReason) {
@@ -238,6 +243,7 @@ export class OcrProcessor extends WorkerHost {
         confidence?: number;
         confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
         resolutionMethod?: string;
+        evidenceCategory?: string;
         requiresManualReview?: boolean;
       } | null = null;
       let classificationResolutionMethod: string | undefined;
@@ -245,10 +251,16 @@ export class OcrProcessor extends WorkerHost {
       let classificationReviewRequirementName: string | undefined;
 
       if (!activeRequirementId && resolvedServiceId && isValidGuid(resolvedServiceId)) {
+        const applicantName = [transaction?.user?.firstName, transaction?.user?.lastName]
+          .filter((name): name is string => Boolean(name?.trim()))
+          .join(' ');
         const classification = await this.classificationService.classifyDocument(
           ocrResult.text,
           resolvedServiceId,
-          { ocrConfidence: Number(ocrResult.confidence || 0) },
+          {
+            ocrConfidence: Number(ocrResult.confidence || 0),
+            ...(applicantName ? { applicantName } : {}),
+          },
         );
         classificationResolutionMethod = classification?.resolutionMethod;
         classificationReviewReason = classification?.reviewReason;
@@ -258,6 +270,7 @@ export class OcrProcessor extends WorkerHost {
             confidence: classification.confidence,
             confidenceTier: classification.confidenceTier,
             resolutionMethod: classification.resolutionMethod,
+            evidenceCategory: classification.evidenceCategory,
             requiresManualReview: classification.requiresManualReview,
           };
         }
@@ -284,6 +297,8 @@ export class OcrProcessor extends WorkerHost {
             confidence: classification.confidence,
             confidenceTier: classification.confidenceTier,
             resolutionMethod: classification.resolutionMethod,
+            evidenceCategory: classification.evidenceCategory,
+            preprocessingApplied,
             aiRawResponse: JSON.stringify(classification),
             wasRerouted: false,
             requiresManualReview: classification.requiresManualReview,
@@ -319,6 +334,8 @@ export class OcrProcessor extends WorkerHost {
             confidence: classificationAuditInfo.confidence,
             confidenceTier: classificationAuditInfo.confidenceTier,
             resolutionMethod: classificationAuditInfo.resolutionMethod,
+            evidenceCategory: classificationAuditInfo.evidenceCategory,
+            preprocessingApplied,
             wasRerouted: true,
             rerouteReason: classificationReviewReason || 'No active requirement was resolved.',
             requiresManualReview: true,

@@ -87,7 +87,7 @@ describe('ClassificationService', () => {
       expect(result?.requirementId).toBeNull();
       expect(result?.requiresManualReview).toBe(true);
       expect(result?.confidenceTier).toBe('LOW');
-      expect(result?.reviewReason).toContain('explicit unreadable-scan markers');
+      expect(result?.reviewReason).toContain('LOW_OCR_QUALITY');
     });
 
     it('does not assign a requirement when OCR has insufficient evidence for the model suggestion', async () => {
@@ -116,7 +116,84 @@ describe('ClassificationService', () => {
 
       expect(result?.requirementId).toBeNull();
       expect(result?.requiresManualReview).toBe(true);
-      expect(result?.reviewReason).toContain('sufficient requirement evidence');
+      expect(result?.reviewReason).toContain('WEAK_ID_EVIDENCE');
+    });
+
+    it('accepts a readable UMID as a government-ID requirement even when the requirement label is absent from OCR', async () => {
+      const buyerIdRequirement = '6045E1E9-D39D-42BD-B2F8-E9BC482F6D17';
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: buyerIdRequirement,
+            name: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+        confidence: 0.94,
+      });
+
+      const result = await service.classifyDocument(
+        'REPUBLIC OF THE PHILIPPINES\nUnified Multi-Purpose ID\nUMID\nCRN-0111-0348138-9\nLYDIA CALIPUSAN',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 93, applicantName: 'Lydia Calipusan' },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: buyerIdRequirement,
+          requiresManualReview: false,
+          evidenceScore: expect.any(Number),
+        }),
+      );
+      expect(result?.evidenceScore).toBeGreaterThanOrEqual(0.5);
+    });
+
+    it('keeps a government ID in manual review when Buyer and Seller ID requirements exist but the holder does not match the selected party', async () => {
+      const buyerIdRequirement = '6045E1E9-D39D-42BD-B2F8-E9BC482F6D17';
+      const sellerIdRequirement = 'B26AE45C-F39D-42BD-B2F8-E9BC482F6D18';
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: buyerIdRequirement,
+            name: 'Valid Government Issued ID of Buyer',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: sellerIdRequirement,
+            name: 'Valid Government Issued ID of Seller',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Valid Government Issued ID of Buyer',
+        confidence: 0.96,
+      });
+
+      const result = await service.classifyDocument(
+        'SOCIAL SECURITY SYSTEM\nMARIA SANTOS\nSSS ID 33-9883994-8',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95, applicantName: 'Juan Dela Cruz' },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: null,
+          requiresManualReview: true,
+          reviewReason: expect.stringContaining('PARTY_IDENTITY_UNVERIFIED'),
+        }),
+      );
     });
 
     it('should fetch candidates from ServiceChecklistEntity with prompt guidelines and classify text', async () => {
@@ -164,6 +241,7 @@ describe('ClassificationService', () => {
         reviewReason: '',
         qualityScore: 1,
         evidenceScore: 0.75,
+        evidenceCategory: 'REQUIREMENT_TEXT',
       });
 
       expect(mockBedrockService.classifyDocument).toHaveBeenCalledWith(
@@ -181,6 +259,83 @@ describe('ClassificationService', () => {
           }),
         ]),
         undefined,
+      );
+    });
+
+    it.each([
+      ['UMID', 'Unified Multi-Purpose ID'],
+      ['SSS', 'Social Security System'],
+      ['GSIS', 'GSIS ID'],
+      ['PhilHealth', 'PhilHealth ID'],
+      ['PhilSys', 'Philippine Identification Card'],
+      ['National ID', 'National ID'],
+      ['driver license', "Driver's License"],
+      ['passport', 'Passport'],
+      ['PRC', 'Professional Regulation Commission'],
+      ['postal', 'Postal ID'],
+      ['voter', 'Voter ID'],
+      ['TIN', 'TIN ID'],
+    ])('accepts %s issuer evidence for a generic government-ID requirement', async (_family, cue) => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_ID_1,
+            name: 'Valid Government Issued ID',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Valid Government Issued ID',
+        confidence: 0.94,
+      });
+
+      const result = await service.classifyDocument(
+        `REPUBLIC OF THE PHILIPPINES\\n${cue}\\nCARD HOLDER NAME`,
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95 },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: MOCK_REQ_ID_1,
+          requiresManualReview: false,
+          evidenceCategory: 'GOVERNMENT_ID',
+        }),
+      );
+    });
+
+    it('always routes a Seller government-ID requirement to manual review without a seller authority source', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_ID_1,
+            name: 'Valid Government Issued ID of Seller',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Valid Government Issued ID of Seller',
+        confidence: 0.98,
+      });
+
+      const result = await service.classifyDocument(
+        'SOCIAL SECURITY SYSTEM\\nMARIA SANTOS\\nSSS ID 33-9883994-8',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95, sellerName: 'Maria Santos' },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: null,
+          requiresManualReview: true,
+          reviewReason: 'PARTY_IDENTITY_UNVERIFIED',
+        }),
       );
     });
 

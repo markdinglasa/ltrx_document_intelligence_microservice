@@ -13,6 +13,9 @@ import { InternalHttpModule } from '../../shared/infrastructure/http/internal-ht
 import { IPdfSplitterService } from '../../shared/utils/pdf-splitter.service.abstract.js';
 import { PdfSplitterService } from '../../shared/utils/pdf-splitter.service.js';
 import { DocumentConversionService } from '../../shared/utils/document-conversion.service.js';
+import { DocumentImagePreprocessorService } from '../ocr/services/document-image-preprocessor.service.js';
+import { IdLayoutAnalysisService } from '../ocr/services/id-layout-analysis.service.js';
+import { OcrPipelineService } from '../ocr/services/ocr-pipeline.service.js';
 import { ClassificationModule } from '../classification/classification.module.js';
 import { ExtractionModule } from '../extraction/extraction.module.js';
 import { ValidationModule } from '../validation/validation.module.js';
@@ -57,6 +60,9 @@ import { ParentOcrCompletionService } from './services/parent-ocr-completion.ser
     { provide: IPdfSplitterService, useClass: PdfSplitterService },
     PdfSplitterService,
     DocumentConversionService,
+    DocumentImagePreprocessorService,
+    IdLayoutAnalysisService,
+    OcrPipelineService,
     OcrProcessor,
     BatchUploadProcessor,
     DocumentRoutingNotificationService,

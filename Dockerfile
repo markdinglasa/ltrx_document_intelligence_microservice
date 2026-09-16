@@ -8,7 +8,7 @@ FROM node:24.11.1-alpine AS builder
 WORKDIR /app
 
 # Install dependencies for native modules and document conversion
-RUN apk add --no-cache python3 make g++ libreoffice
+RUN apk add --no-cache python3 make g++ libreoffice poppler-utils
 
 # Copy package files
 COPY package*.json ./
@@ -33,7 +33,7 @@ FROM node:24.11.1-alpine AS production
 # Install runtime dependencies for sharp (vips) and document conversion (libreoffice)
 # Note: We copy node_modules from builder to avoid native module compilation issues
 # Create app user
-RUN apk add --no-cache vips-dev libreoffice && \
+RUN apk add --no-cache vips-dev libreoffice poppler-utils && \
     addgroup -g 1001 -S nodejs && \
     adduser -S backend -u 1001 && \
     mkdir -p /app && \

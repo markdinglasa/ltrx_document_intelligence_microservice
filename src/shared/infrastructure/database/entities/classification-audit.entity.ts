@@ -46,6 +46,12 @@ export default class ClassificationAuditEntity {
   @Column({ name: 'ResolutionMethod', type: 'varchar', length: 50, nullable: true })
   resolutionMethod?: string | null;
 
+  @Column({ name: 'EvidenceCategory', type: 'varchar', length: 50, nullable: true })
+  evidenceCategory?: string | null;
+
+  @Column({ name: 'PreprocessingApplied', type: 'bit', nullable: false, default: false })
+  preprocessingApplied!: boolean;
+
   @Column({ name: 'AiRawResponse', type: 'text', nullable: true })
   aiRawResponse?: string | null;
 

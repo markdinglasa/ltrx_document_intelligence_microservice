@@ -21,6 +21,35 @@ export function normalizeRequirementName(value?: string | null): string {
 }
 
 export const PHILIPPINE_DOCUMENT_ALIASES: DocumentAliasDefinition[] = [
+  // Philippine government-issued identification documents. Requirements are often
+  // labelled generically (for example, "Valid Government Issued-ID") while the
+  // document itself only identifies its issuer or card family.
+  {
+    canonicalPattern:
+      /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)|(?:id|identification).*\b(?:buyer|seller|applicant)\b/i,
+    aliases: [
+      'umid',
+      'unified multi-purpose id',
+      'unified multipurpose id',
+      'sss id',
+      'social security system',
+      'gsis id',
+      'philhealth',
+      'philhealth id',
+      'philsys',
+      'national id',
+      'philippine identification card',
+      'driver license',
+      "driver's license",
+      'passport',
+      'prc id',
+      'professional regulation commission',
+      'postal id',
+      'voter id',
+      'tin id',
+      'tax identification number',
+    ],
+  },
   // Titles: CTC, TCT, CCT, OCT
   {
     canonicalPattern: /certificate\s+of\s+title/i,
