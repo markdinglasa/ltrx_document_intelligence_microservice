@@ -25,6 +25,8 @@ import { OcrProcessor } from '../ocr.processor.js';
 import { DocumentRoutingNotificationService } from '../../services/document-routing-notification.service.js';
 import { ParentOcrCompletionService } from '../../services/parent-ocr-completion.service.js';
 import { DocumentImagePreprocessorService } from '../../../ocr/services/document-image-preprocessor.service.js';
+import { IdLayoutAnalysisService } from '../../../ocr/services/id-layout-analysis.service.js';
+import { OcrPipelineService } from '../../../ocr/services/ocr-pipeline.service.js';
 
 describe('OcrProcessor', () => {
   let processor: OcrProcessor;
@@ -35,6 +37,7 @@ describe('OcrProcessor', () => {
   let mockExtractionService: any;
   let mockAuditTrailService: any;
   let mockClassificationAuditService: any;
+  let mockOcrPipelineService: any;
   let mockDocRepo: any;
   let mockReqRepo: any;
   let mockOcrHistoryRepo: any;
@@ -154,6 +157,22 @@ describe('OcrProcessor', () => {
       logClassification: jest.fn().mockResolvedValue({ id: 'audit-1' }),
     };
 
+    const mockIdLayoutAnalysisService = {
+      analyzeLayout: jest.fn().mockResolvedValue({
+        normalizedPage: Buffer.from('mock-normalized'),
+        regions: [],
+      }),
+    };
+
+    mockOcrPipelineService = {
+      processOcrWithLayoutFallback: jest.fn().mockImplementation(async (buffer: Buffer, fileName: string, s3Key?: string) => {
+        if (fileName?.toLowerCase().endsWith('.pdf') && s3Key) {
+          return mockTextractService.extractTextFromS3(s3Key);
+        }
+        return mockTextractService.extractText(buffer);
+      }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OcrProcessor,
@@ -161,6 +180,8 @@ describe('OcrProcessor', () => {
         { provide: TextractService, useValue: mockTextractService },
         { provide: ValidationService, useValue: mockValidationService },
         { provide: DocumentImagePreprocessorService, useValue: mockDocumentImagePreprocessorService },
+        { provide: IdLayoutAnalysisService, useValue: mockIdLayoutAnalysisService },
+        { provide: OcrPipelineService, useValue: mockOcrPipelineService },
         { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: ExtractionService, useValue: mockExtractionService },
@@ -270,11 +291,11 @@ describe('OcrProcessor', () => {
 
       await processor.process(mockJob);
 
-      expect(mockDocumentImagePreprocessorService.preprocess).toHaveBeenCalledWith(
+      expect(mockOcrPipelineService.processOcrWithLayoutFallback).toHaveBeenCalledWith(
         Buffer.from('sample pdf content'),
         'captured-id.jpg',
+        'docs/doc-1.jpg',
       );
-      expect(mockTextractService.extractText).toHaveBeenCalledWith(Buffer.from('enhanced image'));
       expect(mockRequirementDocumentGuardService.hashContent).toHaveBeenCalledWith(
         Buffer.from('sample pdf content'),
       );

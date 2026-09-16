@@ -259,6 +259,7 @@ export class OcrProcessor extends WorkerHost {
           resolvedServiceId,
           {
             ocrConfidence: Number(ocrResult.confidence || 0),
+            fileName,
             ...(applicantName ? { applicantName } : {}),
           },
         );

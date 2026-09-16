@@ -65,11 +65,17 @@ export function assessOcrQuality(text: string, ocrConfidence?: number): OcrQuali
     signals.push('REPEATED_OCR_CONTENT');
   }
 
-  if (words.length < 5) {
+  // Government ID cards (UMID, PhilHealth, TIN, etc.) are sparse by design.
+  // Lower the threshold from 5 to 3 meaningful words to avoid penalising card-format documents.
+  if (words.length < 3) {
     signals.push('INSUFFICIENT_MEANINGFUL_TEXT');
   }
 
-  const confidence = typeof ocrConfidence === 'number' ? ocrConfidence : 100;
+  // Defensively normalise confidence: Textract returns 0–100, but callers sometimes pass 0–1.
+  // Treat any value ≤ 1 as already-normalised fraction and scale it up to 0–100.
+  const rawConfidence = typeof ocrConfidence === 'number' ? ocrConfidence : 100;
+  const confidence = rawConfidence <= 1 && rawConfidence >= 0 ? rawConfidence * 100 : rawConfidence;
+
   if (confidence < 50) {
     signals.push('LOW_TEXTRACT_CONFIDENCE');
   } else if (confidence < 70) {
@@ -83,7 +89,7 @@ export function assessOcrQuality(text: string, ocrConfidence?: number): OcrQuali
       (confidence / 100) *
         (hardFailure || binaryLineRatio >= 0.5 ? 0 : 1) *
         (repeatedLineRatio >= 0.5 ? 0.5 : 1) *
-        (words.length < 5 ? 0.5 : 1),
+        (words.length < 3 ? 0.5 : 1),
     ),
   );
 
@@ -101,11 +107,11 @@ export function assessOcrQuality(text: string, ocrConfidence?: number): OcrQuali
 
   return {
     isReadable: true,
-    requiresManualReview: confidence < 70 || repeatedLineRatio >= 0.5 || words.length < 5,
+    requiresManualReview: confidence < 70 || repeatedLineRatio >= 0.5 || words.length < 3,
     qualityScore,
     signals,
     failureReason:
-      confidence < 70 || repeatedLineRatio >= 0.5 || words.length < 5
+      confidence < 70 || repeatedLineRatio >= 0.5 || words.length < 3
         ? 'OCR quality is insufficient for unattended classification.'
         : undefined,
   };

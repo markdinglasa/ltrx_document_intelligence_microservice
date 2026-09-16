@@ -52,6 +52,7 @@ export interface ClassificationContext {
   applicantName?: string;
   transactionNumber?: string;
   ocrConfidence?: number;
+  fileName?: string;
 }
 
 export interface RequirementCandidate {

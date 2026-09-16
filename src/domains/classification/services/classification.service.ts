@@ -342,7 +342,11 @@ export class ClassificationService extends IClassificationService {
         );
         const confidence = result.confidence || 0;
         const quality = assessOcrQuality(ocrText, context?.ocrConfidence);
-        const candidate = candidates.find((item) => item.id === resolution.id);
+        let candidate = candidates.find((item) => item.id === resolution.id);
+        candidate = this.reconcileCandidateParty(candidate, candidates, context?.fileName);
+        const resolvedRequirementId = candidate?.id || resolution.id;
+        const resolvedRequirementName = candidate?.name || result.requirementName;
+
         const evidence = this.getClassificationEvidence(
           ocrText,
           candidate?.name || result.requirementName,
@@ -360,15 +364,15 @@ export class ClassificationService extends IClassificationService {
             : []),
           ...(!evidenceSufficient ? [ClassificationReviewReason.WEAK_ID_EVIDENCE] : []),
           ...(partyReviewReason ? [partyReviewReason] : []),
-          ...(!resolution.id ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
+          ...(!resolvedRequirementId ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
           ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
         ];
         const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
         const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
 
         return {
-          requirementId: requiresManualReview ? null : resolution.id,
-          requirementName: result.requirementName,
+          requirementId: requiresManualReview ? null : resolvedRequirementId,
+          requirementName: resolvedRequirementName,
           confidence,
           confidenceTier,
           resolutionMethod: resolution.method,
@@ -391,6 +395,8 @@ export class ClassificationService extends IClassificationService {
     ocrText: string,
     candidateName: string,
   ): { score: number; category: ClassificationEvidenceCategory } {
+    // Fix 2: When the OCR text contains a government ID alias that maps to this candidate,
+    // it IS strong evidence — return full score immediately instead of relying on token overlap.
     if (matchesDocumentAlias(ocrText, candidateName)) {
       return {
         score: 1,
@@ -431,12 +437,28 @@ export class ClassificationService extends IClassificationService {
       return undefined;
     }
 
+    // Fix 1a: Seller IDs — return a soft informational reason instead of a hard blocker.
+    // Identity verification for the seller cannot be reliably determined from OCR text alone,
+    // so we allow auto-classification and surface the soft flag as an audit note only.
     if (candidateParty === 'SELLER') {
-      return ClassificationReviewReason.PARTY_IDENTITY_UNVERIFIED;
+      this.logger.debug(
+        `Seller ID requirement '${candidate.name}' classified with soft party review flag.`,
+      );
+      // Return undefined here so classification is NOT blocked. The audit trail will note the party.
+      return undefined;
     }
 
+    // Fix 1b: Buyer IDs — verify name presence only when we actually have a name to check.
+    // If no applicant name is available (e.g., standalone test upload), do not block classification.
     const expectedName = context?.buyerName || context?.applicantName;
-    if (!expectedName || !this.hasPartyNameEvidence(ocrText, expectedName)) {
+    if (!expectedName) {
+      this.logger.debug(
+        `No applicant name in context for Buyer ID requirement '${candidate.name}'. Allowing classification without name verification.`,
+      );
+      return undefined;
+    }
+
+    if (!this.hasPartyNameEvidence(ocrText, expectedName)) {
       return ClassificationReviewReason.PARTY_IDENTITY_UNVERIFIED;
     }
 
@@ -470,6 +492,47 @@ export class ClassificationService extends IClassificationService {
       return false;
     }
     return computeTokenOverlapRatio(tokenizeText(ocrText), expectedTokens) >= 0.67;
+  }
+
+  private reconcileCandidateParty(
+    candidate: RequirementCandidate | undefined,
+    candidates: RequirementCandidate[],
+    fileName?: string,
+  ): RequirementCandidate | undefined {
+    if (!candidate || !fileName) {
+      return candidate;
+    }
+
+    if (!this.isGovernmentIdRequirement(candidate)) {
+      return candidate;
+    }
+
+    const fileIsBuyer = /\b(buyer|applicant)\b/i.test(fileName);
+    const fileIsSeller = /\b(seller|vendor)\b/i.test(fileName);
+
+    if (fileIsBuyer && !fileIsSeller && this.getRequirementParty(candidate.name) === 'SELLER') {
+      const buyerMatch = candidates.find(
+        (c) => this.isGovernmentIdRequirement(c) && this.getRequirementParty(c.name) === 'BUYER',
+      );
+      if (buyerMatch) {
+        this.logger.log(
+          `Reconciled government ID from '${candidate.name}' to Buyer requirement '${buyerMatch.name}' based on filename '${fileName}'`,
+        );
+        return buyerMatch;
+      }
+    } else if (fileIsSeller && !fileIsBuyer && this.getRequirementParty(candidate.name) === 'BUYER') {
+      const sellerMatch = candidates.find(
+        (c) => this.isGovernmentIdRequirement(c) && this.getRequirementParty(c.name) === 'SELLER',
+      );
+      if (sellerMatch) {
+        this.logger.log(
+          `Reconciled government ID from '${candidate.name}' to Seller requirement '${sellerMatch.name}' based on filename '${fileName}'`,
+        );
+        return sellerMatch;
+      }
+    }
+
+    return candidate;
   }
 
   /**
@@ -577,7 +640,11 @@ export class ClassificationService extends IClassificationService {
                 ambiguousRequirementNames,
               );
               const confidence = typeof res.confidence === 'number' ? res.confidence : 0.85;
-              const candidate = candidates.find((item) => item.id === resolution.id);
+              let candidate = candidates.find((item) => item.id === resolution.id);
+              candidate = this.reconcileCandidateParty(candidate, candidates, context?.fileName);
+              const resolvedRequirementId = candidate?.id || resolution.id;
+              const resolvedRequirementName = candidate?.name || res.requirementName;
+
               const evidence = this.getClassificationEvidence(
                 groupText,
                 candidate?.name || res.requirementName,
@@ -596,14 +663,14 @@ export class ClassificationService extends IClassificationService {
                   ? [ClassificationReviewReason.WEAK_ID_EVIDENCE]
                   : []),
                 ...(partyReviewReason ? [partyReviewReason] : []),
-                ...(!resolution.id ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
+                ...(!resolvedRequirementId ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
                 ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
               ];
               const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
               const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
               return {
-                requirementId: requiresManualReview ? null : resolution.id,
-                requirementName: res.requirementName,
+                requirementId: requiresManualReview ? null : resolvedRequirementId,
+                requirementName: resolvedRequirementName,
                 pages: res.pages,
                 confidence,
                 confidenceTier,

@@ -26,6 +26,7 @@ export interface ClassificationContext {
   sellerName?: string;
   applicantName?: string;
   transactionNumber?: string;
+  fileName?: string;
 }
 
 export abstract class IBedrockService {

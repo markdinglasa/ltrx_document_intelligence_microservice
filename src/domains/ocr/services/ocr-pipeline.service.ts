@@ -18,12 +18,24 @@ export class OcrPipelineService {
     fileName: string,
     s3Key?: string,
   ): Promise<any> {
-    const isPdf = fileName.toLowerCase().endsWith('.pdf');
+    const isPdf =
+      (fileBuffer.length >= 4 && fileBuffer.subarray(0, 4).toString() === '%PDF') ||
+      fileName.toLowerCase().endsWith('.pdf');
     let pages: Buffer[] = [];
 
     if (isPdf) {
       try {
         pages = await this.documentImagePreprocessorService.rasterizePdf(fileBuffer);
+        // Empty array means pdftoppm is unavailable on this host (binary absent).
+        // Treat this the same as a rasterization failure and go straight to Textract.
+        if (pages.length === 0) {
+          if (s3Key) {
+            const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
+            return { ...fallbackResult, preprocessingApplied: false };
+          }
+          const fallbackResult = await this.textractService.extractText(fileBuffer);
+          return { ...fallbackResult, preprocessingApplied: false };
+        }
       } catch (error: any) {
         this.logger.warn(`PDF rasterization failed, falling back to basic OCR: ${error.message}`);
         if (s3Key) {
@@ -46,8 +58,9 @@ export class OcrPipelineService {
 
     const pageResults = await Promise.all(
       pages.map(async (page, index) => {
+        const pageFileName = isPdf ? `page_${index + 1}.png` : fileName;
         // 1. Layout Analysis
-        const layout = await this.idLayoutAnalysisService.analyzeLayout(page, fileName);
+        const layout = await this.idLayoutAnalysisService.analyzeLayout(page, pageFileName);
         const preprocessingApplied = !layout.normalizedPage.equals(page);
 
         // 2. OCR Original

@@ -28,26 +28,69 @@ export const PHILIPPINE_DOCUMENT_ALIASES: DocumentAliasDefinition[] = [
     canonicalPattern:
       /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)|(?:id|identification).*\b(?:buyer|seller|applicant)\b/i,
     aliases: [
+      // UMID / SSS / GSIS
       'umid',
       'unified multi-purpose id',
       'unified multipurpose id',
       'sss id',
+      'sss',
       'social security system',
       'gsis id',
-      'philhealth',
-      'philhealth id',
+      'gsis',
+      // PhilSys / National ID
       'philsys',
       'national id',
       'philippine identification card',
+      'philippine identification system',
+      'psa',
+      'psa id',
+      // PhilHealth
+      'philhealth',
+      'philhealth id',
+      // Driver's License
       'driver license',
       "driver's license",
+      'lto',
+      'land transportation office',
+      // Passport
       'passport',
+      'republic of the philippines',
+      // PRC
       'prc id',
       'professional regulation commission',
+      'prc',
+      // Postal ID
       'postal id',
+      // Voter ID
       'voter id',
+      "voter's id",
+      "voter's identification card",
+      'comelec',
+      // TIN ID
       'tin id',
+      'tin card',
+      'tin',
       'tax identification number',
+      // NBI
+      'nbi clearance',
+      'nbi',
+      'national bureau of investigation',
+      // PNP
+      'pnp id',
+      'pnp',
+      'philippine national police',
+      // OWWA / OFW
+      'owwa',
+      'ofw id',
+      // Senior Citizen
+      'senior citizen id',
+      'osca id',
+      // PWD
+      'pwd id',
+      'persons with disability',
+      // CRNS / IDs with CRN label
+      'crn',
+      'common reference number',
     ],
   },
   // Titles: CTC, TCT, CCT, OCT

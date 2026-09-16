@@ -24,13 +24,73 @@ export interface LayoutAnalysisResult {
 @Injectable()
 export class IdLayoutAnalysisService {
   private readonly logger = new Logger(IdLayoutAnalysisService.name);
+  private cvInstance: any = null;
+
+  /**
+   * true  → init was attempted (success or failure)
+   * null  → not yet attempted
+   */
+  private cvInitialized: boolean | null = null;
+
+  /** Captured error message from the one-time init attempt, if any. */
+  private cvInitError: string | null = null;
 
   constructor(private readonly preprocessor: DocumentImagePreprocessorService) {}
+
+  /**
+   * Lazily resolves the OpenCV module and validates that `Mat` is a callable
+   * constructor.  The resolution is attempted only once; subsequent calls
+   * return the cached result immediately without re-logging.
+   *
+   * Returns `null` when OpenCV is unavailable so callers can skip gracefully.
+   */
+  private async getCv(): Promise<any | null> {
+    // Already attempted — return cached outcome immediately (no extra logging).
+    if (this.cvInitialized !== null) {
+      return this.cvInitError ? null : this.cvInstance;
+    }
+
+    this.cvInitialized = true;
+
+    try {
+      const rawCv: any = cv;
+      let resolved: any;
+
+      if (typeof rawCv.then === 'function') {
+        resolved = await rawCv;
+      } else if (rawCv.default && typeof rawCv.default.then === 'function') {
+        resolved = await rawCv.default;
+      } else {
+        resolved = rawCv.default || rawCv;
+      }
+
+      if (typeof resolved?.Mat !== 'function') {
+        throw new Error('cv.Mat is not a constructor — OpenCV WASM did not fully initialize');
+      }
+
+      this.cvInstance = resolved;
+    } catch (err: any) {
+      this.cvInitError = err.message;
+      // Log only once at first call so the warning does not repeat per request.
+      this.logger.warn(
+        `OpenCV unavailable; layout analysis will be skipped on all requests: ${err.message}`,
+      );
+    }
+
+    return this.cvInitError ? null : this.cvInstance;
+  }
 
   // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 18 to the 15 allowed. [+11 locations]sonarqube(typescript:S3776)
   async analyzeLayout(imageBuffer: Buffer, fileName: string): Promise<LayoutAnalysisResult> {
     // 1. Normalize the page using the existing preprocessor first
     const normalizedPage = await this.preprocessor.preprocess(imageBuffer, fileName);
+
+    // Resolve OpenCV — returns null when unavailable (init failure already logged once).
+    const cvModule = await this.getCv();
+    if (!cvModule) {
+      // OpenCV unavailable — return graceful fallback without additional logging.
+      return { normalizedPage, regions: [] };
+    }
 
     try {
       const image = sharp(normalizedPage);
@@ -44,30 +104,30 @@ export class IdLayoutAnalysisService {
       const { data, info } = await image.grayscale().raw().toBuffer({ resolveWithObject: true });
 
       // Create OpenCV Mat
-      const mat = new cv.Mat(info.height, info.width, cv.CV_8UC1);
+      const mat = new cvModule.Mat(info.height, info.width, cvModule.CV_8UC1);
       mat.data.set(data);
 
       // Apply Canny Edge Detection
-      const edges = new cv.Mat();
-      cv.Canny(mat, edges, 50, 150, 3, false);
+      const edges = new cvModule.Mat();
+      cvModule.Canny(mat, edges, 50, 150, 3, false);
 
       // Find Contours
-      const contours = new cv.MatVector();
-      const hierarchy = new cv.Mat();
-      cv.findContours(edges, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+      const contours = new cvModule.MatVector();
+      const hierarchy = new cvModule.Mat();
+      cvModule.findContours(edges, contours, hierarchy, cvModule.RETR_EXTERNAL, cvModule.CHAIN_APPROX_SIMPLE);
 
       const regions: any[] = [];
       const imageArea = info.width * info.height;
 
       for (let i = 0; i < contours.size(); ++i) {
         const contour = contours.get(i);
-        const area = cv.contourArea(contour);
+        const area = cvModule.contourArea(contour);
 
         // Filter out small noise (must be at least 5% of the page)
         const minArea = imageArea * 0.05;
         if (area < minArea) continue;
 
-        const rect = cv.boundingRect(contour);
+        const rect = cvModule.boundingRect(contour);
         // ID card aspect ratio is typically ~1.58
         const aspectRatio = Math.max(rect.width / rect.height, rect.height / rect.width);
         if (aspectRatio < 1.2 || aspectRatio > 2.2) continue;

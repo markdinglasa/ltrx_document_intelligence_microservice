@@ -270,11 +270,19 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
   }
 
   private formatContextSection(context?: ClassificationContext): string {
-    if (!context?.buyerName && !context?.sellerName && !context?.applicantName) {
+    if (
+      !context?.buyerName &&
+      !context?.sellerName &&
+      !context?.applicantName &&
+      !context?.fileName
+    ) {
       return '';
     }
 
     const lines: string[] = ['\n--- TRANSACTION PARTIES CONTEXT & DISAMBIGUATION ---'];
+    if (context.fileName) {
+      lines.push(`- Source Document File Name: ${context.fileName}`);
+    }
     if (context.buyerName || context.applicantName) {
       lines.push(`- Buyer / Applicant: ${context.buyerName || context.applicantName}`);
     }
@@ -288,10 +296,11 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
     lines.push(`
 CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
 - When encountering Philippine Government Identification cards (e.g. Passport, Driver License, UMID, PhilSys, SSS, PRC, Postal ID) or pages containing specimen signatures:
-  1. Carefully inspect the person's name on the ID/signatures.
-  2. If the ID or signature belongs to the Buyer / Applicant, classify it under the Buyer ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Buyer").
-  3. If the ID or signature belongs to the Seller / Vendor, classify it under the Seller ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Seller").
-  4. DO NOT mark a Buyer or Seller government ID as "Unclassified", "OTHER_FILES", or "UNCATEGORIZED" if corresponding Buyer/Seller ID requirements exist in the Allowed Document Categories.`);
+  1. Inspect the source file name and person's name on the ID/signatures.
+  2. If the source file name or text indicates "Buyer" (e.g. "Valid ID (Buyer)", "Buyer ID"), classify it under the Buyer ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Buyer").
+  3. If the source file name or text indicates "Seller" (e.g. "Valid ID (Seller)", "Seller ID"), classify it under the Seller ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Seller").
+  4. If the person's name matches Buyer / Applicant, classify under Buyer ID requirement. If it matches Seller / Vendor, classify under Seller ID requirement.
+  5. DO NOT mark a Buyer or Seller government ID as "Unclassified", "OTHER_FILES", or "UNCATEGORIZED" if corresponding Buyer/Seller ID requirements exist in the Allowed Document Categories.`);
 
     return lines.join('\n') + '\n';
   }

@@ -21,6 +21,7 @@ import { OCRFailureReason } from '../../../../shared/common/ocr-enums.js';
 import { BatchUploadProcessor } from '../batch-upload.processor.js';
 import { DocumentRoutingNotificationService } from '../../services/document-routing-notification.service.js';
 import { ParentOcrCompletionService } from '../../services/parent-ocr-completion.service.js';
+import { OcrPipelineService } from '../../../ocr/services/ocr-pipeline.service.js';
 
 describe('BatchUploadProcessor', () => {
   let processor: BatchUploadProcessor;
@@ -145,11 +146,21 @@ describe('BatchUploadProcessor', () => {
       logClassification: jest.fn().mockResolvedValue({ id: 'audit-batch-1' }),
     };
 
+    const mockOcrPipelineService = {
+      processOcrWithLayoutFallback: jest.fn().mockImplementation(async (buffer: Buffer, fileName: string, s3Key?: string) => {
+        if (s3Key) {
+          return mockTextractService.extractTextFromS3(s3Key);
+        }
+        return mockTextractService.extractText(buffer);
+      }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         BatchUploadProcessor,
         { provide: S3Service, useValue: mockS3Service },
         { provide: TextractService, useValue: mockTextractService },
+        { provide: OcrPipelineService, useValue: mockOcrPipelineService },
         { provide: ClassificationService, useValue: mockClassificationService },
         { provide: PdfSplitterService, useValue: mockPdfSplitterService },
         { provide: DocumentConversionService, useValue: mockDocumentConversionService },
@@ -310,6 +321,7 @@ describe('BatchUploadProcessor', () => {
           applicantName: 'Juan Dela Cruz',
           transactionNumber: 'TXN-100',
           ocrConfidence: 95,
+          fileName: 'composite.pdf',
         },
       );
       expect(mockPdfSplitterService.splitByPages).toHaveBeenCalled();

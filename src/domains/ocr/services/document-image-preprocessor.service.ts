@@ -18,6 +18,14 @@ const MAX_INPUT_PIXELS = 40_000_000;
 export class DocumentImagePreprocessorService {
   private readonly logger = new Logger(DocumentImagePreprocessorService.name);
 
+  /**
+   * Cached result of the one-time `pdftoppm` availability probe.
+   *  - `null`  → not yet checked
+   *  - `true`  → binary found
+   *  - `false` → binary not found (WARN already emitted once)
+   */
+  private pdftoppmAvailable: boolean | null = null;
+
   async preprocess(fileBuffer: Buffer, fileName: string): Promise<Buffer> {
     if (!IMAGE_EXTENSIONS.has(extname(fileName).toLowerCase())) {
       return fileBuffer;
@@ -43,7 +51,34 @@ export class DocumentImagePreprocessorService {
     }
   }
 
+  /**
+   * Probes for `pdftoppm` exactly once and caches the result.
+   * When the binary is absent a single WARN is emitted here and never repeated.
+   */
+  private async checkPdftoppmAvailable(): Promise<boolean> {
+    if (this.pdftoppmAvailable !== null) return this.pdftoppmAvailable;
+
+    try {
+      await execFileAsync('pdftoppm', ['-v']);
+      this.pdftoppmAvailable = true;
+    } catch {
+      this.pdftoppmAvailable = false;
+      this.logger.warn(
+        'pdftoppm binary not found on this host — PDF rasterization will be skipped and ' +
+          'Textract will be used directly for all PDF documents. ' +
+          'Install poppler-utils (or run `brew install poppler` on macOS) to enable local layout cropping.',
+      );
+    }
+
+    return this.pdftoppmAvailable;
+  }
+
   async rasterizePdf(pdfBuffer: Buffer): Promise<Buffer[]> {
+    // Return early without logging when binary is confirmed absent.
+    if (!(await this.checkPdftoppmAvailable())) {
+      return [];
+    }
+
     const tempDir = await mkdtemp(join(tmpdir(), 'pdf-rasterize-'));
     try {
       const pdfPath = join(tempDir, 'input.pdf');

@@ -159,10 +159,13 @@ export class BatchUploadProcessor extends WorkerHost {
         return { success: false, reason: failureReason };
       }
 
-      // 3. Perform OCR on the (now guaranteed) PDF using pipeline
+      // 3. Perform OCR using pipeline
+      // If the upload was originally an image, pass the raw image buffer to avoid rasterizing the newly created PDF
+      const isRawImage = /\.(png|jpe?g|webp|bmp|tiff?)$/i.test(fileName);
+      const ocrBuffer = isRawImage ? rawFileBuffer : fileBuffer;
       let ocrResult;
       try {
-        ocrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(fileBuffer, fileName, s3Key);
+        ocrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(ocrBuffer, fileName, s3Key);
       } catch (error: any) {
         const permanentFailureReason = getPermanentTextractFailureReason(error);
         if (permanentFailureReason) {
@@ -218,6 +221,7 @@ export class BatchUploadProcessor extends WorkerHost {
           applicantName: buyerFullName || undefined,
           transactionNumber: transaction?.transactionNumber || undefined,
           ocrConfidence: Number(ocrResult.confidence || 0),
+          fileName,
         },
       );
 

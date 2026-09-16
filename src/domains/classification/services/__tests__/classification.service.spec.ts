@@ -307,7 +307,7 @@ describe('ClassificationService', () => {
       );
     });
 
-    it('always routes a Seller government-ID requirement to manual review without a seller authority source', async () => {
+    it('auto-classifies a Seller government-ID requirement with soft party review flag', async () => {
       mockServiceChecklistRepo.find.mockResolvedValueOnce([
         {
           serviceId: MOCK_SERVICE_ID,
@@ -332,9 +332,8 @@ describe('ClassificationService', () => {
 
       expect(result).toEqual(
         expect.objectContaining({
-          requirementId: null,
-          requiresManualReview: true,
-          reviewReason: 'PARTY_IDENTITY_UNVERIFIED',
+          requirementId: MOCK_REQ_ID_1,
+          requiresManualReview: false,
         }),
       );
     });

@@ -2,6 +2,7 @@ import AccessibleLinkEntity from "./accessible-link.entity";
 import AuditExportJobEntity from "./audit-export-job.entity";
 import AuditTrailEntity from "./audit-trail.entity";
 import CategoryEntity from "./category.entity";
+import ClassificationAuditEntity from "./classification-audit.entity";
 import CollectionMethodEntity from "./collection-method.entity";
 import CollectionEntity from "./collection.entity";
 import CompanyEntity from "./company.entity";
@@ -39,6 +40,7 @@ export default {
   AuditExportJobEntity,
   AuditTrailEntity,
   CategoryEntity,
+  ClassificationAuditEntity,
   CollectionEntity,
   CollectionMethodEntity,
   CompanyEntity,

@@ -1,7 +1,53 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { DocumentImagePreprocessorService } from '../document-image-preprocessor.service.js';
 
+// Mock only child_process and fs/promises; do NOT mock node:util (breaks sharp's util.debuglog).
+jest.mock('node:child_process', () => ({
+  execFile: jest.fn(),
+}));
+jest.mock('node:fs/promises', () => ({
+  mkdtemp: jest.fn(),
+  writeFile: jest.fn(),
+  readdir: jest.fn(),
+  readFile: jest.fn(),
+  rm: jest.fn(),
+}));
+
+// execFileAsync = promisify(execFile).
+// Because promisify wraps the function, we can't intercept execFileAsync directly.
+// Instead we patch the underlying execFile mock to call node-style callbacks so
+// promisify's wrapper resolves/rejects as expected.
+const mockExecFileFn = execFile as jest.MockedFunction<any>;
+
+/** Convenience: make execFile resolve (callback with null error). */
+function mockExecFileResolve() {
+  mockExecFileFn.mockImplementationOnce((_cmd: any, _args: any, cb: any) => cb(null, '', ''));
+}
+
+/** Convenience: make execFile reject (callback with the given error). */
+function mockExecFileReject(err: Error) {
+  mockExecFileFn.mockImplementationOnce((_cmd: any, _args: any, cb: any) => cb(err, '', ''));
+}
+
+const mockMkdtemp = mkdtemp as jest.MockedFunction<any>;
+const mockWriteFile = writeFile as jest.MockedFunction<any>;
+const mockReaddir = readdir as jest.MockedFunction<any>;
+const mockReadFile = readFile as jest.MockedFunction<any>;
+const mockRm = rm as jest.MockedFunction<any>;
+
 describe('DocumentImagePreprocessorService', () => {
-  const service = new DocumentImagePreprocessorService();
+  let service: DocumentImagePreprocessorService;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    service = new DocumentImagePreprocessorService();
+    mockMkdtemp.mockResolvedValue('/tmp/pdf-rasterize-xyz');
+    mockWriteFile.mockResolvedValue(undefined);
+    mockRm.mockResolvedValue(undefined);
+  });
+
+  // ─── preprocess() ────────────────────────────────────────────────────────────
 
   it('trims blank borders and normalizes orientation for image uploads', async () => {
     const image = Buffer.from(`
@@ -35,5 +81,106 @@ describe('DocumentImagePreprocessorService', () => {
     );
 
     await expect(service.preprocess(oversizedSvg, 'captured-id.png')).resolves.toBe(oversizedSvg);
+  });
+
+  // ─── rasterizePdf() ──────────────────────────────────────────────────────────
+
+  describe('rasterizePdf', () => {
+    it('returns [] immediately when pdftoppm binary is not found (ENOENT)', async () => {
+      const enoentError: any = new Error('spawn pdftoppm ENOENT');
+      enoentError.code = 'ENOENT';
+      mockExecFileReject(enoentError);
+
+      const result = await service.rasterizePdf(Buffer.from('%PDF'));
+
+      expect(result).toEqual([]);
+      // Temporary directory should NOT be created when binary check fails early.
+      expect(mockMkdtemp).not.toHaveBeenCalled();
+    });
+
+    it('emits the pdftoppm unavailable WARN exactly once even when called multiple times', async () => {
+      const loggerWarnSpy = jest.spyOn((service as any).logger, 'warn');
+      const enoentError: any = new Error('spawn pdftoppm ENOENT');
+      enoentError.code = 'ENOENT';
+      // First -v probe fails → binary absent; subsequent calls use cached false, no more syscalls
+      mockExecFileReject(enoentError);
+
+      await service.rasterizePdf(Buffer.from('%PDF'));
+      await service.rasterizePdf(Buffer.from('%PDF'));
+      await service.rasterizePdf(Buffer.from('%PDF'));
+
+      // Warning must appear only once regardless of call count
+      const pdftoppmWarns = loggerWarnSpy.mock.calls.filter((args) =>
+        args[0]?.includes('pdftoppm binary not found'),
+      );
+      expect(pdftoppmWarns).toHaveLength(1);
+    });
+
+    it('returns page buffers when pdftoppm is available', async () => {
+      const page1 = Buffer.from('page1-png-data');
+      const page2 = Buffer.from('page2-png-data');
+
+      // First call is -v probe (success), second is the actual conversion
+      mockExecFileResolve(); // -v check
+      mockExecFileResolve(); // actual pdftoppm run
+      mockMkdtemp.mockResolvedValue('/tmp/pdf-rasterize-xyz');
+      mockReaddir.mockResolvedValue(['page-1.png', 'page-2.png']);
+      mockReadFile.mockResolvedValueOnce(page1).mockResolvedValueOnce(page2);
+
+      const result = await service.rasterizePdf(Buffer.from('%PDF'));
+
+      expect(result).toHaveLength(2);
+      expect(result[0]).toEqual(page1);
+      expect(result[1]).toEqual(page2);
+      expect(mockRm).toHaveBeenCalledWith('/tmp/pdf-rasterize-xyz', {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it('sorts pages numerically (page-2.png before page-10.png)', async () => {
+      const pageBuffers: Record<string, Buffer> = {
+        'page-1.png': Buffer.from('p1'),
+        'page-2.png': Buffer.from('p2'),
+        'page-10.png': Buffer.from('p10'),
+      };
+
+      mockExecFileResolve(); // -v check
+      mockExecFileResolve(); // actual pdftoppm run
+      mockMkdtemp.mockResolvedValue('/tmp/pdf-rasterize-xyz');
+      mockReaddir.mockResolvedValue(['page-10.png', 'page-1.png', 'page-2.png']);
+      mockReadFile.mockImplementation((_path: string) => {
+        const fileName = _path.split('/').pop()!;
+        return Promise.resolve(pageBuffers[fileName]);
+      });
+
+      const result = await service.rasterizePdf(Buffer.from('%PDF'));
+
+      expect(result).toHaveLength(3);
+      expect(result[0]).toEqual(Buffer.from('p1'));
+      expect(result[1]).toEqual(Buffer.from('p2'));
+      expect(result[2]).toEqual(Buffer.from('p10'));
+    });
+
+    it('throws and logs WARN when pdftoppm conversion fails for reasons other than ENOENT', async () => {
+      const loggerWarnSpy = jest.spyOn((service as any).logger, 'warn');
+      // -v probe succeeds → binary is available
+      mockExecFileResolve();
+      // Actual conversion fails with a non-ENOENT error
+      mockExecFileReject(new Error('pdftoppm: corrupt PDF'));
+      mockMkdtemp.mockResolvedValue('/tmp/pdf-rasterize-xyz');
+
+      await expect(service.rasterizePdf(Buffer.from('%PDF'))).rejects.toThrow(
+        'pdftoppm: corrupt PDF',
+      );
+      expect(loggerWarnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('PDF rasterization failed'),
+      );
+      // tempDir must always be cleaned up
+      expect(mockRm).toHaveBeenCalledWith('/tmp/pdf-rasterize-xyz', {
+        recursive: true,
+        force: true,
+      });
+    });
   });
 });
