@@ -1,5 +1,5 @@
-import { IdLayoutAnalysisService } from '../id-layout-analysis.service.js';
 import { DocumentImagePreprocessorService } from '../document-image-preprocessor.service.js';
+import { IdLayoutAnalysisService } from '../id-layout-analysis.service.js';
 
 // ─── Mock OpenCV ─────────────────────────────────────────────────────────────
 // Each test controls whether cv resolves with a valid Mat or not.
@@ -49,9 +49,7 @@ describe('IdLayoutAnalysisService', () => {
       await service.analyzeLayout(Buffer.from('raw-image-2'), 'id2.png');
       await service.analyzeLayout(Buffer.from('raw-image-3'), 'id3.png');
 
-      const opencvWarns = warnSpy.mock.calls.filter((args) =>
-        args[0]?.includes('OpenCV unavailable'),
-      );
+      const opencvWarns = warnSpy.mock.calls.filter((args) => args?.includes('OpenCV unavailable'));
       // Must be exactly 1 regardless of call count (cached init)
       expect(opencvWarns).toHaveLength(1);
     });
