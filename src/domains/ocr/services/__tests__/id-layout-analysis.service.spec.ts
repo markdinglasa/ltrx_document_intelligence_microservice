@@ -49,7 +49,9 @@ describe('IdLayoutAnalysisService', () => {
       await service.analyzeLayout(Buffer.from('raw-image-2'), 'id2.png');
       await service.analyzeLayout(Buffer.from('raw-image-3'), 'id3.png');
 
-      const opencvWarns = warnSpy.mock.calls.filter((args) => args?.includes('OpenCV unavailable'));
+      const opencvWarns = warnSpy.mock.calls.filter((args) =>
+        args?.some((arg: any) => arg?.includes('OpenCV unavailable')),
+      );
       // Must be exactly 1 regardless of call count (cached init)
       expect(opencvWarns).toHaveLength(1);
     });

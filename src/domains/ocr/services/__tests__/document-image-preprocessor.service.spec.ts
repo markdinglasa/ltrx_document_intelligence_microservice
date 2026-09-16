@@ -111,8 +111,9 @@ describe('DocumentImagePreprocessorService', () => {
 
       // Warning must appear only once regardless of call count
       const pdftoppmWarns = loggerWarnSpy.mock.calls.filter((args) =>
-        args?.includes('pdftoppm binary not found'),
+        args?.some((arg: any) => arg?.includes('pdftoppm binary not found')),
       );
+
       expect(pdftoppmWarns).toHaveLength(1);
     });
 
