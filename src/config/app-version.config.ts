@@ -1,1 +1,1 @@
-export const OCR_MICROSERVICE_VERSION = '1.0.10';
+export const OCR_MICROSERVICE_VERSION = '1.0.12';
