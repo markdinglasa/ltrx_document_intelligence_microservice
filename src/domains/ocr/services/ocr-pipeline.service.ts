@@ -19,7 +19,7 @@ export class OcrPipelineService {
     s3Key?: string,
   ): Promise<any> {
     const isPdf =
-      (fileBuffer.length >= 4 && fileBuffer.subarray(0, 4).toString() === '%PDF') ||
+      (fileBuffer.length >= 4 && fileBuffer.subarray(0, 1024).includes('%PDF')) ||
       fileName.toLowerCase().endsWith('.pdf');
     let pages: Buffer[] = [];
 
