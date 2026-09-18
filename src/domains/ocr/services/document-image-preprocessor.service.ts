@@ -84,13 +84,13 @@ export class DocumentImagePreprocessorService {
       const pdfPath = join(tempDir, 'input.pdf');
       await writeFile(pdfPath, pdfBuffer);
 
-      await execFileAsync('pdftoppm', ['-png', '-r', '300', pdfPath, join(tempDir, 'page')]);
+      await execFileAsync('pdftoppm', ['-jpeg', '-r', '200', pdfPath, join(tempDir, 'page')]);
 
       const files = await readdir(tempDir);
       const pageFiles = files
-        .filter((f) => f.startsWith('page-') && f.endsWith('.png'))
+        .filter((f) => f.startsWith('page-') && f.endsWith('.jpg'))
         .sort((a, b) => {
-          // Sort numerically: page-1.png, page-10.png
+          // Sort numerically: page-1.jpg, page-10.jpg
           const numA = Number.parseInt(a.replace(/[^0-9]/g, ''), 10);
           const numB = Number.parseInt(b.replace(/[^0-9]/g, ''), 10);
           return numA - numB;

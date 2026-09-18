@@ -58,21 +58,30 @@ export class OcrPipelineService {
 
     const pageResults = await Promise.all(
       pages.map(async (page, index) => {
-        const pageFileName = isPdf ? `page_${index + 1}.png` : fileName;
+        const pageFileName = isPdf ? `page_${index + 1}.jpg` : fileName;
         // 1. Layout Analysis
         const layout = await this.idLayoutAnalysisService.analyzeLayout(page, pageFileName);
         const preprocessingApplied = !layout.normalizedPage.equals(page);
 
         // 2. OCR Original
         let originalOcrResult: any = null;
-        originalOcrResult = await this.textractService.extractText(page).catch(() => null);
+        originalOcrResult = await this.textractService.extractText(page).catch((error) => {
+          this.logger.warn(`OCR failed for original page ${index + 1}: ${error.message}`);
+          return null;
+        });
 
         // 3. OCR Enhanced + Crops
         const enhancedOcrResult = await this.textractService
           .extractText(layout.normalizedPage)
-          .catch(() => null);
+          .catch((error) => {
+             this.logger.warn(`OCR failed for enhanced page ${index + 1}: ${error.message}`);
+             return null;
+          });
         const cropOcrs = await Promise.all(
-          layout.regions.map((r) => this.textractService.extractText(r.buffer).catch(() => null)),
+          layout.regions.map((r, i) => this.textractService.extractText(r.buffer).catch((error) => {
+             this.logger.warn(`OCR failed for crop ${i} of page ${index + 1}: ${error.message}`);
+             return null;
+          })),
         );
 
         // Merge enhanced and crops
@@ -92,6 +101,14 @@ export class OcrPipelineService {
     // Merge all pages
     const validResults = pageResults.filter(Boolean);
     if (validResults.length === 0) {
+      if (s3Key) {
+        this.logger.warn('Text extraction failed for all rasterized pages, falling back to S3 async extraction');
+        const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
+        return {
+          ...fallbackResult,
+          preprocessingApplied: false,
+        };
+      }
       throw new Error('Text extraction failed for all pages');
     }
 
