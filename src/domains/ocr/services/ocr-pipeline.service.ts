@@ -60,7 +60,7 @@ export class OcrPipelineService {
       pages = [fileBuffer];
     }
 
-    const limitPages = pLimit(8);
+    const limitPages = pLimit(5);
     const pageResults = await Promise.all(
       pages.map((page, index) =>
         limitPages(async () => {
