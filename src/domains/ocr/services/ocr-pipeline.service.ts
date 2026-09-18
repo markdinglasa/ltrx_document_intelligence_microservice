@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
 import { DocumentImagePreprocessorService } from './document-image-preprocessor.service.js';
 import { IdLayoutAnalysisService } from './id-layout-analysis.service.js';
+import pLimit from 'p-limit';
 
 @Injectable()
 export class OcrPipelineService {
@@ -56,8 +57,9 @@ export class OcrPipelineService {
       pages = [fileBuffer];
     }
 
+    const limitPages = pLimit(2);
     const pageResults = await Promise.all(
-      pages.map(async (page, index) => {
+      pages.map((page, index) => limitPages(async () => {
         const pageFileName = isPdf ? `page_${index + 1}.jpg` : fileName;
         // 1. Layout Analysis
         const layout = await this.idLayoutAnalysisService.analyzeLayout(page, pageFileName);
@@ -77,11 +79,13 @@ export class OcrPipelineService {
              this.logger.warn(`OCR failed for enhanced page ${index + 1}: ${error.message}`);
              return null;
           });
+          
+        const limitCrops = pLimit(2);
         const cropOcrs = await Promise.all(
-          layout.regions.map((r, i) => this.textractService.extractText(r.buffer).catch((error) => {
+          layout.regions.map((r, i) => limitCrops(() => this.textractService.extractText(r.buffer).catch((error) => {
              this.logger.warn(`OCR failed for crop ${i} of page ${index + 1}: ${error.message}`);
              return null;
-          })),
+          }))),
         );
 
         // Merge enhanced and crops
@@ -95,7 +99,7 @@ export class OcrPipelineService {
         }
 
         return mergedEnhanced || originalOcrResult;
-      }),
+      })),
     );
 
     // Merge all pages

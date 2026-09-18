@@ -1,23 +1,19 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import {
-  TextractClient,
-  TextractClientConfig,
-  DetectDocumentTextCommand,
-  StartDocumentTextDetectionCommand,
-  GetDocumentTextDetectionCommand,
   AnalyzeDocumentCommand,
   Block,
+  DetectDocumentTextCommand,
   FeatureType,
+  GetDocumentTextDetectionCommand,
+  StartDocumentTextDetectionCommand,
+  TextractClient,
+  TextractClientConfig,
 } from '@aws-sdk/client-textract';
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 
-import {
-  ITextractService,
-  ExtractedBlock,
-  ExtractionResult,
-} from './textract.service.abstract.js';
 import { normalizeS3Key } from './s3.service.js';
 import { getPermanentTextractFailureReason } from './textract-error.util.js';
+import { ExtractedBlock, ExtractionResult, ITextractService } from './textract.service.abstract.js';
 
 export type { ExtractedBlock, ExtractionResult };
 
@@ -36,6 +32,7 @@ export class TextractService extends ITextractService {
 
     const clientConfig: TextractClientConfig = {
       region,
+      maxAttempts: 10,
     };
 
     if (accessKeyId && secretAccessKey) {
@@ -120,12 +117,12 @@ export class TextractService extends ITextractService {
     } catch (error) {
       const metadata = (error as { $metadata?: { requestId?: string } })?.$metadata;
       const logMessage = `Textract extraction failed: ${JSON.stringify({
-          s3Key: cleanKey,
-          jobId,
-          requestId: metadata?.requestId,
-          errorName: (error as { name?: string })?.name,
-          message: (error as { message?: string })?.message,
-        })}`;
+        s3Key: cleanKey,
+        jobId,
+        requestId: metadata?.requestId,
+        errorName: (error as { name?: string })?.name,
+        message: (error as { message?: string })?.message,
+      })}`;
       if (getPermanentTextractFailureReason(error)) {
         this.logger.warn(logMessage);
       } else {
@@ -173,20 +170,23 @@ export class TextractService extends ITextractService {
         try {
           const result = await this.extractText(page);
           // Override the page number for all blocks in this result
-          const updatedBlocks = result.blocks.map(block => ({
+          const updatedBlocks = result.blocks.map((block) => ({
             ...block,
-            pageNumber: index + 1
+            pageNumber: index + 1,
           }));
           return {
             text: result.text,
             confidence: result.confidence,
-            blocks: updatedBlocks
+            blocks: updatedBlocks,
           };
-        } catch (error) {
-          this.logger.warn(`Failed to extract text from page ${index + 1}`);
+        } catch (error: unknown) {
+          this.logger.warn(
+            `Failed to extract text from page ${index + 1}`,
+            (error as Error)?.message,
+          );
           return { text: '', confidence: 0, blocks: [] };
         }
-      })
+      }),
     );
 
     let fullText = '';
@@ -210,14 +210,18 @@ export class TextractService extends ITextractService {
     return {
       text: fullText,
       confidence: overallConfidence,
-      blocks: allBlocks
+      blocks: allBlocks,
     };
   }
 
   /**
    * Poll Textract until asynchronous text detection job finishes.
    */
-  private async _waitForTextDetection(jobId: string, maxAttempts = 60, intervalMs = 2000): Promise<void> {
+  private async _waitForTextDetection(
+    jobId: string,
+    maxAttempts = 60,
+    intervalMs = 2000,
+  ): Promise<void> {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const command = new GetDocumentTextDetectionCommand({ JobId: jobId });
       const response = await this.textractClient.send(command);
