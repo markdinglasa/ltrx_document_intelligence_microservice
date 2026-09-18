@@ -118,14 +118,14 @@ describe('DocumentImagePreprocessorService', () => {
     });
 
     it('returns page buffers when pdftoppm is available', async () => {
-      const page1 = Buffer.from('page1-png-data');
-      const page2 = Buffer.from('page2-png-data');
+      const page1 = Buffer.from('page1-jpg-data');
+      const page2 = Buffer.from('page2-jpg-data');
 
       // First call is -v probe (success), second is the actual conversion
       mockExecFileResolve(); // -v check
       mockExecFileResolve(); // actual pdftoppm run
       mockMkdtemp.mockResolvedValue('/tmp/pdf-rasterize-xyz');
-      mockReaddir.mockResolvedValue(['page-1.png', 'page-2.png']);
+      mockReaddir.mockResolvedValue(['page-1.jpg', 'page-2.jpg']);
       mockReadFile.mockResolvedValueOnce(page1).mockResolvedValueOnce(page2);
 
       const result = await service.rasterizePdf(Buffer.from('%PDF'));
@@ -139,17 +139,17 @@ describe('DocumentImagePreprocessorService', () => {
       });
     });
 
-    it('sorts pages numerically (page-2.png before page-10.png)', async () => {
+    it('sorts pages numerically (page-2.jpg before page-10.jpg)', async () => {
       const pageBuffers: Record<string, Buffer> = {
-        'page-1.png': Buffer.from('p1'),
-        'page-2.png': Buffer.from('p2'),
-        'page-10.png': Buffer.from('p10'),
+        'page-1.jpg': Buffer.from('p1'),
+        'page-2.jpg': Buffer.from('p2'),
+        'page-10.jpg': Buffer.from('p10'),
       };
 
       mockExecFileResolve(); // -v check
       mockExecFileResolve(); // actual pdftoppm run
       mockMkdtemp.mockResolvedValue('/tmp/pdf-rasterize-xyz');
-      mockReaddir.mockResolvedValue(['page-10.png', 'page-1.png', 'page-2.png']);
+      mockReaddir.mockResolvedValue(['page-10.jpg', 'page-1.jpg', 'page-2.jpg']);
       mockReadFile.mockImplementation((_path: string) => {
         const fileName = _path.split('/').pop()!;
         return Promise.resolve(pageBuffers[fileName]);
