@@ -1,8 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
+import pLimit from 'p-limit';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
 import { DocumentImagePreprocessorService } from './document-image-preprocessor.service.js';
 import { IdLayoutAnalysisService } from './id-layout-analysis.service.js';
-import pLimit from 'p-limit';
 
 @Injectable()
 export class OcrPipelineService {
@@ -14,6 +14,7 @@ export class OcrPipelineService {
     private readonly textractService: TextractService,
   ) {}
 
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 17 to the 15 allowed. [+10 locations]sonarqube(typescript:S3776)
   async processOcrWithLayoutFallback(
     fileBuffer: Buffer,
     fileName: string,
@@ -37,8 +38,10 @@ export class OcrPipelineService {
           const fallbackResult = await this.textractService.extractText(fileBuffer);
           return { ...fallbackResult, preprocessingApplied: false };
         }
-      } catch (error: any) {
-        this.logger.warn(`PDF rasterization failed, falling back to basic OCR: ${error.message}`);
+      } catch (error: unknown) {
+        this.logger.warn(
+          `PDF rasterization failed, falling back to basic OCR: ${(error as Error).message}`,
+        );
         if (s3Key) {
           const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
           return {
@@ -57,56 +60,73 @@ export class OcrPipelineService {
       pages = [fileBuffer];
     }
 
-    const limitPages = pLimit(2);
+    const limitPages = pLimit(8);
     const pageResults = await Promise.all(
-      pages.map((page, index) => limitPages(async () => {
-        const pageFileName = isPdf ? `page_${index + 1}.jpg` : fileName;
-        // 1. Layout Analysis
-        const layout = await this.idLayoutAnalysisService.analyzeLayout(page, pageFileName);
-        const preprocessingApplied = !layout.normalizedPage.equals(page);
+      pages.map((page, index) =>
+        limitPages(async () => {
+          const pageFileName = isPdf ? `page_${index + 1}.jpg` : fileName;
+          // 1. Layout Analysis
+          const layout = await this.idLayoutAnalysisService.analyzeLayout(page, pageFileName);
+          const preprocessingApplied = !layout.normalizedPage.equals(page);
 
-        // 2. OCR Original
-        let originalOcrResult: any = null;
-        originalOcrResult = await this.textractService.extractText(page).catch((error) => {
-          this.logger.warn(`OCR failed for original page ${index + 1}: ${error.message}`);
-          return null;
-        });
-
-        // 3. OCR Enhanced + Crops
-        const enhancedOcrResult = await this.textractService
-          .extractText(layout.normalizedPage)
-          .catch((error) => {
-             this.logger.warn(`OCR failed for enhanced page ${index + 1}: ${error.message}`);
-             return null;
+          // 2. OCR Original
+          let originalOcrResult: any = null;
+          originalOcrResult = await this.textractService.extractText(page).catch((error) => {
+            this.logger.warn(`OCR failed for original page ${index + 1}: ${error.message}`);
+            return null;
           });
-          
-        const limitCrops = pLimit(2);
-        const cropOcrs = await Promise.all(
-          layout.regions.map((r, i) => limitCrops(() => this.textractService.extractText(r.buffer).catch((error) => {
-             this.logger.warn(`OCR failed for crop ${i} of page ${index + 1}: ${error.message}`);
-             return null;
-          }))),
-        );
 
-        // Merge enhanced and crops
-        const mergedEnhanced = this.mergeOcrResults(enhancedOcrResult, cropOcrs.filter(Boolean));
+          // 3. OCR Enhanced + Crops
+          let enhancedOcrResult: any = null;
+          if (preprocessingApplied) {
+            enhancedOcrResult = await this.textractService
+              .extractText(layout.normalizedPage)
+              .catch((error) => {
+                this.logger.warn(`OCR failed for enhanced page ${index + 1}: ${error.message}`);
+                return null;
+              });
+          } else {
+            // If no preprocessing was applied, the enhanced image is identical to the original image.
+            // Reuse the original result to save an unnecessary AWS API call.
+            enhancedOcrResult = originalOcrResult;
+          }
 
-        // 4. Select best
-        if (preprocessingApplied && originalOcrResult) {
-          const originalScore = this.scoreOcrResult(originalOcrResult);
-          const enhancedScore = this.scoreOcrResult(mergedEnhanced);
-          return enhancedScore > originalScore ? mergedEnhanced : originalOcrResult;
-        }
+          const limitCrops = pLimit(3);
+          const cropOcrs = await Promise.all(
+            layout.regions.map((r, i) =>
+              limitCrops(() =>
+                this.textractService.extractText(r.buffer).catch((error) => {
+                  this.logger.warn(
+                    `OCR failed for crop ${i} of page ${index + 1}: ${error.message}`,
+                  );
+                  return null;
+                }),
+              ),
+            ),
+          );
 
-        return mergedEnhanced || originalOcrResult;
-      })),
+          // Merge enhanced and crops
+          const mergedEnhanced = this.mergeOcrResults(enhancedOcrResult, cropOcrs.filter(Boolean));
+
+          // 4. Select best
+          if (preprocessingApplied && originalOcrResult) {
+            const originalScore = this.scoreOcrResult(originalOcrResult);
+            const enhancedScore = this.scoreOcrResult(mergedEnhanced);
+            return enhancedScore > originalScore ? mergedEnhanced : originalOcrResult;
+          }
+
+          return mergedEnhanced || originalOcrResult;
+        }),
+      ),
     );
 
     // Merge all pages
     const validResults = pageResults.filter(Boolean);
     if (validResults.length === 0) {
       if (s3Key) {
-        this.logger.warn('Text extraction failed for all rasterized pages, falling back to S3 async extraction');
+        this.logger.warn(
+          'Text extraction failed for all rasterized pages, falling back to S3 async extraction',
+        );
         const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
         return {
           ...fallbackResult,
@@ -157,7 +177,7 @@ export class OcrPipelineService {
         }
       }
     }
-
+    //SONARQUBE ISSUE: Using `join()` for Array.from(lines) will use Object's default stringification format ('[object Object]') when stringified.sonarqube(typescript:S6551)
     const fullText = Array.from(lines).join('\n');
     const avgConfidence = allBlocks.length > 0 ? totalConfidence / allBlocks.length : 0;
 
