@@ -49,6 +49,24 @@ export class TextractService extends ITextractService {
       'landtrax';
   }
 
+  private async withRetry<T>(operation: () => Promise<T>, maxRetries = 5, baseDelayMs = 1000): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await operation();
+      } catch (error: any) {
+        attempt++;
+        const isThrottling = error.name === 'ProvisionedThroughputExceededException' || error.__type === 'ProvisionedThroughputExceededException';
+        if (attempt > maxRetries || !isThrottling) {
+          throw error;
+        }
+        const delay = baseDelayMs * Math.pow(2, attempt - 1) + Math.random() * 100; // Add jitter
+        this.logger.warn(`Provisioned rate exceeded. Retrying attempt ${attempt}/${maxRetries} in ${Math.round(delay)}ms`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
   /**
    * Extract text from a single-page image buffer.
    * @param fileBuffer Buffer containing the image
@@ -60,7 +78,7 @@ export class TextractService extends ITextractService {
       const command = new DetectDocumentTextCommand({
         Document: { Bytes: fileBuffer },
       });
-      const response = await this.textractClient.send(command);
+      const response = await this.withRetry(() => this.textractClient.send(command));
 
       return this._mapBlocksToExtractionResult(response.Blocks || []);
     } catch (error) {
@@ -145,7 +163,7 @@ export class TextractService extends ITextractService {
         FeatureTypes: [FeatureType.FORMS, FeatureType.TABLES],
       });
 
-      const response = await this.textractClient.send(command);
+      const response = await this.withRetry(() => this.textractClient.send(command));
       return response.Blocks || [];
     } catch (error) {
       this.logger.error('Error analyzing forms and tables', error);

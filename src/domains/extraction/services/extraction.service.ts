@@ -222,6 +222,7 @@ export class ExtractionService extends IExtractionService {
         return [];
       }
 
+      // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 16 to the 15 allowed. [+11 locations]sonarqube(typescript:S3776)
       return await this.withExtractedFieldTransaction(async (repository) => {
         const existingFields = await repository.find({
           where: { documentId, deletedDate: IsNull() },

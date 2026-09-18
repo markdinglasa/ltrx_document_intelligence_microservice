@@ -60,6 +60,12 @@ export class OcrPipelineService {
       pages = [fileBuffer];
     }
 
+    if (pages.length > 5 && s3Key) {
+      this.logger.log(`Document has ${pages.length} pages. Routing directly to asynchronous Textract API to avoid rate limits.`);
+      const asyncResult = await this.textractService.extractTextFromS3(s3Key);
+      return { ...asyncResult, preprocessingApplied: false };
+    }
+
     const limitPages = pLimit(5);
     const pageResults = await Promise.all(
       pages.map((page, index) =>
