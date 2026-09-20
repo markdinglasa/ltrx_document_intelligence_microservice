@@ -8,6 +8,26 @@ import { OCRStatus } from '../../../shared/common/ocr-enums.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import { DocumentRoutingNotificationService } from './document-routing-notification.service.js';
 
+function buildReviewReasonMessages(reasons: Set<string>): string[] {
+  const messages: string[] = [];
+  if (reasons.has('UNRESOLVED_REQUIREMENT')) {
+    messages.push('The document type could not be matched to any requirement in the checklist.');
+  }
+  if (reasons.has('WEAK_ID_EVIDENCE')) {
+    messages.push('The document text did not contain enough identifying keywords to confirm the document type.');
+  }
+  if (reasons.has('LOW_OCR_QUALITY')) {
+    messages.push('The scan quality was too low for reliable automatic classification.');
+  }
+  if (reasons.has('LOW_MODEL_CONFIDENCE')) {
+    messages.push('The AI classification confidence was below the required threshold.');
+  }
+  if (reasons.has('PARTY_IDENTITY_UNVERIFIED')) {
+    messages.push('The identity of the document holder could not be verified against the transaction parties.');
+  }
+  return messages;
+}
+
 export type ParentOcrCompletionState =
   'NO_CHILDREN' | 'ALREADY_TERMINAL' | 'PENDING' | 'ERROR' | 'WARNING' | 'COMPLETED';
 
@@ -46,7 +66,7 @@ export class ParentOcrCompletionService {
 
     const children = await this.documentRepo.find({
       where: { parentDocumentId: input.parentDocumentId, deletedDate: IsNull() },
-      select: ['id', 'category', 'ocrProcessed', 'ocrProcessFailedReason', 'notes'],
+      select: ['id', 'category', 'ocrProcessed', 'ocrProcessFailedReason', 'notes', 'classificationReviewReason', 'originalFileName'],
     });
 
     if (children.length === 0) return { state: 'NO_CHILDREN', childCount: 0 };
@@ -85,9 +105,30 @@ export class ParentOcrCompletionService {
       return { state: 'ERROR', childCount: children.length };
     }
 
-    if (children.some((child) => child.category === 'OTHER_FILES')) {
-      const message =
-        'Some pages could not be matched to a checklist requirement. They were moved to Other Files for manual review.';
+    const otherFileChildren = children.filter((child) => child.category === 'OTHER_FILES');
+    if (otherFileChildren.length > 0) {
+      const fileNames = otherFileChildren
+        .map((d) => d.originalFileName || 'Unknown file')
+        .join(', ');
+
+      const uniqueReasons = new Set(
+        otherFileChildren.flatMap((d) =>
+          (d.classificationReviewReason || d.notes || '').split(',').map((r) => r.trim()).filter(Boolean)
+        )
+      );
+
+      const reviewReasonMessages = buildReviewReasonMessages(uniqueReasons);
+
+      const message = otherFileChildren.length === 1
+        ? `1 page could not be automatically matched to a checklist requirement and was moved to Other Files for manual review.`
+        : `${otherFileChildren.length} pages could not be automatically matched to checklist requirements and were moved to Other Files for manual review.`;
+
+      const details = [
+        `Affected file(s): ${fileNames}.`,
+        ...reviewReasonMessages,
+        `Please review these documents manually and re-assign them to the correct requirement, or replace them if the scan quality is poor.`,
+      ].join(' ');
+
       await this.documentRepo.update(input.parentDocumentId, {
         ocrProcessed: true,
         ocrProcessFailedReason: null,
@@ -101,11 +142,13 @@ export class ParentOcrCompletionService {
         fileName: parent.originalFileName || 'document',
         reason: 'UNCLASSIFIED',
         message,
-        details: 'COMPOSITE_PARENT_WARNING',
+        details,
+        reviewReasonCodes: Array.from(uniqueReasons),
+        affectedFileCount: otherFileChildren.length,
         link: `/transactions/${input.transactionId}`,
       });
       this.logger.log(
-        `Finalized parent OCR warning: parentId=${input.parentDocumentId}, childCount=${children.length}`,
+        `Finalized parent OCR warning: parentId=${input.parentDocumentId}, childCount=${children.length}, affected=${otherFileChildren.length}`,
       );
       return { state: 'WARNING', childCount: children.length };
     }

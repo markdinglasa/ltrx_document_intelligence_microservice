@@ -22,8 +22,9 @@ export interface BatchUploadJobData {
   serviceId?: string | null;
   documentId?: string | null;
   userId: string;
-  s3Key: string;
-  fileName: string;
-  fileSize: number;
-  fileType: string;
+  s3Key?: string;
+  fileName?: string;
+  fileSize?: number;
+  fileType?: string;
+  files?: { s3Key: string; fileName: string; fileSize: number; fileType: string }[];
 }

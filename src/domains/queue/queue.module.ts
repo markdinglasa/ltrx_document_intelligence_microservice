@@ -11,6 +11,8 @@ import TransactionEntity from '../../shared/infrastructure/database/entities/tra
 import TransactionServiceEntity from '../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { InternalHttpModule } from '../../shared/infrastructure/http/internal-http.module.js';
 import { IPdfSplitterService } from '../../shared/utils/pdf-splitter.service.abstract.js';
+import { IPdfMergeService } from '../../shared/utils/pdf-merge.service.abstract.js';
+import { PdfMergeService } from '../../shared/utils/pdf-merge.service.js';
 import { PdfSplitterService } from '../../shared/utils/pdf-splitter.service.js';
 import { DocumentConversionService } from '../../shared/utils/document-conversion.service.js';
 import { DocumentImagePreprocessorService } from '../ocr/services/document-image-preprocessor.service.js';
@@ -58,7 +60,9 @@ import { ParentOcrCompletionService } from './services/parent-ocr-completion.ser
   ],
   providers: [
     { provide: IPdfSplitterService, useClass: PdfSplitterService },
+    { provide: IPdfMergeService, useClass: PdfMergeService },
     PdfSplitterService,
+    PdfMergeService,
     DocumentConversionService,
     DocumentImagePreprocessorService,
     IdLayoutAnalysisService,

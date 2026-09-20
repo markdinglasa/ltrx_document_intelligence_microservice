@@ -21,6 +21,8 @@ export interface DocumentRoutingWarning {
   message: string;
   details?: string | null;
   link?: string | null;
+  reviewReasonCodes?: string[];
+  affectedFileCount?: number;
 }
 
 @Injectable()

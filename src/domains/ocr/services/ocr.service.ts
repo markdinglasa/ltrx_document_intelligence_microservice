@@ -13,17 +13,22 @@ import {
   OCRReasonCode,
   OCRStatus,
 } from '../../../shared/common/ocr-enums.js';
-import { getOcrFailureMetadata, getOcrProcessingFailureMetadata } from '../../../shared/common/ocr-failure.util.js';
+import {
+  getOcrFailureMetadata,
+  getOcrProcessingFailureMetadata,
+} from '../../../shared/common/ocr-failure.util.js';
 import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
+import { ProcessCompositeBatchDto } from '../dtos/process-composite.dto.js';
+
+import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import ExtractedFieldEntity from '../../../shared/infrastructure/database/entities/extracted-field.entity.js';
-import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
 import { BatchUploadJobData, OcrJobData } from '../../queue/ocr-queue.constants.js';
-import { ValidationService } from '../../validation/services/validation.service.js';
-import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { DocumentRoutingNotificationService } from '../../queue/services/document-routing-notification.service.js';
+import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
+import { ValidationService } from '../../validation/services/validation.service.js';
 import { ProcessBatchDto } from '../dtos/process-batch.dto.js';
 import { ProcessReplacementDto } from '../dtos/process-replacement.dto.js';
 import { UpdateFieldDto } from '../dtos/update-field.dto.js';
@@ -269,13 +274,46 @@ export class OcrService extends IOcrService {
    * Submit a large composite multi-requirement PDF for segregation and batch processing.
    */
   async processCompositeBatch(
-    jobData: BatchUploadJobData,
+    dto: ProcessCompositeBatchDto,
   ): Promise<{ success: boolean; message: string }> {
-    this.logger.log(`Enqueuing composite batch upload: ${jobData.fileName}`);
-    await this.ocrBatchQueue.add(`batch-split-${jobData.transactionId}`, jobData);
+    const s3Files =
+      dto.s3Key && dto.fileName
+        ? [
+            {
+              s3Key: dto.s3Key,
+              fileName: dto.fileName,
+              fileSize: dto.fileSize || 0,
+              fileType: dto.fileType || 'application/pdf',
+            },
+          ]
+        : [];
+    const files = dto.files?.length ? dto.files : s3Files;
+
+    if (files.length === 0) {
+      throw new Error('No files provided for composite batch processing');
+    }
+
+    const jobData = {
+      transactionId: dto.transactionId,
+      transactionServiceId: dto.transactionServiceId || null,
+      serviceId: dto.serviceId || null,
+      documentId: dto.documentId || null,
+      userId: dto.userId,
+      files,
+      // Keep these for backward compatibility in case some older jobs expect them
+      s3Key: files[0].s3Key,
+      fileName: files[0].fileName,
+      fileSize: files[0].fileSize,
+      fileType: files[0].fileType,
+    };
+
+    this.logger.log(
+      `Enqueuing composite batch upload with ${files.length} file(s) for transactionId=${dto.transactionId}`,
+    );
+    await this.ocrBatchQueue.add(`batch-split-${dto.transactionId}`, jobData);
     return {
       success: true,
-      message: 'Composite PDF queued for segregation and OCR processing',
+      message: 'Composite documents queued for segregation and OCR processing',
     };
   }
 
@@ -309,9 +347,9 @@ export class OcrService extends IOcrService {
       if (doc.ocrProcessed) {
         if (doc.ocrProcessFailedReason) {
           const mappedFailure = getOcrFailureMetadata(doc.ocrProcessFailedReason);
-          const isProcessingFailure = doc.ocrProcessFailedReason.startsWith(
-            OCR_PROCESSING_FAILURE_PREFIX,
-          ) || mappedFailure.reasonCode === OCRReasonCode.OCR_SERVICE_UNAVAILABLE;
+          const isProcessingFailure =
+            doc.ocrProcessFailedReason.startsWith(OCR_PROCESSING_FAILURE_PREFIX) ||
+            mappedFailure.reasonCode === OCRReasonCode.OCR_SERVICE_UNAVAILABLE;
           status = isProcessingFailure ? OCRStatus.PROCESSING_FAILED : OCRStatus.NOT_READABLE;
           failureMetadata = isProcessingFailure
             ? getOcrProcessingFailureMetadata(
@@ -326,9 +364,10 @@ export class OcrService extends IOcrService {
       return {
         documentId: doc.id,
         status,
-        reasonCode: status === OCRStatus.PROCESSING || status === OCRStatus.SUCCESS
-          ? null
-          : failureMetadata.reasonCode,
+        reasonCode:
+          status === OCRStatus.PROCESSING || status === OCRStatus.SUCCESS
+            ? null
+            : failureMetadata.reasonCode,
         confidence: Number(doc.ocrConfidence || 0),
         failedReason:
           status === OCRStatus.PROCESSING || status === OCRStatus.SUCCESS

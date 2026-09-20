@@ -61,7 +61,9 @@ export class OcrPipelineService {
     }
 
     if (pages.length > 5 && s3Key) {
-      this.logger.log(`Document has ${pages.length} pages. Routing directly to asynchronous Textract API to avoid rate limits.`);
+      this.logger.log(
+        `Document has ${pages.length} pages. Routing directly to asynchronous Textract API to avoid rate limits.`,
+      );
       const asyncResult = await this.textractService.extractTextFromS3(s3Key);
       return { ...asyncResult, preprocessingApplied: false };
     }
@@ -101,6 +103,7 @@ export class OcrPipelineService {
           const cropOcrs = await Promise.all(
             layout.regions.map((r, i) =>
               limitCrops(() =>
+                // SONARQUBE ISSUE: Refactor this code to not nest functions more than 5 levels deep. [+5 locations]
                 this.textractService.extractText(r.buffer).catch((error) => {
                   this.logger.warn(
                     `OCR failed for crop ${i} of page ${index + 1}: ${error.message}`,
