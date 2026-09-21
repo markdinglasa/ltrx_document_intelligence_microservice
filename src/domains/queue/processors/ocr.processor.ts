@@ -275,7 +275,7 @@ export class OcrProcessor extends WorkerHost {
         });
       }
 
-      if (!activeRequirementId && resolvedServiceId && isValidGuid(resolvedServiceId)) {
+      if ((!activeRequirementId || isClassificationEnabled) && resolvedServiceId && isValidGuid(resolvedServiceId)) {
         const applicantName = [transaction?.user?.firstName, transaction?.user?.lastName]
           .filter((name): name is string => Boolean(name?.trim()))
           .join(' ');
@@ -329,6 +329,9 @@ export class OcrProcessor extends WorkerHost {
             wasRerouted: false,
             requiresManualReview: classification.requiresManualReview,
           });
+        } else {
+          activeRequirementId = null;
+          requirementName = 'Unknown Requirement';
         }
       }
 
