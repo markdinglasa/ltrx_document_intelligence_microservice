@@ -111,15 +111,27 @@ export class ExtractionService extends IExtractionService {
         return [];
       }
 
-      const fieldNames = [...selectedMappings.values()].map((mapping) =>
-        mapping.sourceFieldName.trim(),
-      );
+      const fields = [...selectedMappings.values()].map((mapping) => {
+        const targetReq = targetReqMap.get(mapping.targetRequirementId);
+        const description =
+          targetReq?.description?.trim() || targetReq?.placeholder?.trim() || undefined;
+        return {
+          name: mapping.sourceFieldName.trim(),
+          description,
+        };
+      });
+
       const mappingByFieldName = new Map(
         [...selectedMappings.entries()].map(([key, mapping]) => [key, mapping]),
       );
 
+      let documentContext = sourceRequirement?.name?.trim() || '';
+      if (sourceRequirement?.description?.trim()) {
+        documentContext += `\n${sourceRequirement.description.trim()}`;
+      }
+
       // Extract raw values from LLM / Bedrock
-      const extracted = await this.bedrockService.extractFields(ocrText, fieldNames);
+      const extracted = await this.bedrockService.extractFields(ocrText, fields, documentContext);
 
       const seenFields = new Set<string>();
       return (extracted || []).flatMap((item) => {

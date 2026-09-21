@@ -142,11 +142,15 @@ describe('ExtractionService', () => {
         placeholder: 'Unit No./PBL',
       });
 
-      expect(mockBedrockService.extractFields).toHaveBeenCalledWith(expect.any(String), [
-        'Title No.',
-        "Buyer's Name",
-        'Unit No./PBL',
-      ]);
+      expect(mockBedrockService.extractFields).toHaveBeenCalledWith(
+        expect.any(String),
+        [
+          { name: 'Title No.', description: 'Certificate title number' },
+          { name: "Buyer's Name", description: undefined },
+          { name: 'Unit No./PBL', description: undefined },
+        ],
+        expect.any(String),
+      );
     });
 
     it('prefers service-specific highest-priority mapping and falls back to field name placeholder', async () => {

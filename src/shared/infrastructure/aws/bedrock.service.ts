@@ -14,6 +14,7 @@ import {
   IBedrockService,
   MultiPageGroupResult,
   RequirementCandidate,
+  FieldExtractionRequest,
 } from './bedrock.service.abstract.js';
 
 export type {
@@ -22,6 +23,7 @@ export type {
   FieldExtractionResult,
   MultiPageGroupResult,
   RequirementCandidate,
+  FieldExtractionRequest,
 };
 
 export type BedrockModelFamily = 'nova' | 'claude';
@@ -71,10 +73,7 @@ export function isNonRetryableBedrockError(error: unknown): boolean {
     $metadata?: { httpStatusCode?: number };
   };
 
-  return (
-    candidate?.$metadata?.httpStatusCode === 400 ||
-    candidate?.name === 'ValidationException'
-  );
+  return candidate?.$metadata?.httpStatusCode === 400 || candidate?.name === 'ValidationException';
 }
 
 function isNullOrUndefined(field: { value: string | null }): string | null {
@@ -108,8 +107,7 @@ export class BedrockService extends IBedrockService {
 
     this.bedrockClient = new BedrockRuntimeClient(clientConfig);
     this.modelId =
-      this.configService.get<string>('aws.bedrock.modelId') ||
-      'global.amazon.nova-2-lite-v1:0';
+      this.configService.get<string>('aws.bedrock.modelId') || 'global.amazon.nova-2-lite-v1:0';
     validateBedrockModelId(this.modelId);
     this.modelFamily = getBedrockModelFamily(this.modelId);
     this.logger.log(`Configured Bedrock model family: ${this.modelFamily}`);
@@ -245,22 +243,28 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
 
   private normalizeCandidates(
     candidates: (RequirementCandidate | string)[],
-  ): { name: string; guideline?: string }[] {
+  ): { name: string; guideline?: string; description?: string }[] {
     return candidates.map((c) => {
       if (typeof c === 'string') {
         return { name: c.trim() };
       }
       return {
         name: c.name.trim(),
-        guideline: c.prompt?.trim() || c.description?.trim(),
+        guideline: c.prompt?.trim(),
+        description: c.description?.trim(),
       };
     });
   }
 
-  private formatCandidateList(candidates: { name: string; guideline?: string }[]): string {
+  private formatCandidateList(
+    candidates: { name: string; guideline?: string; description?: string }[],
+  ): string {
     return candidates
       .map((c, index) => {
         let desc = `${index + 1}. Category: "${c.name}"`;
+        if (c.description) {
+          desc += `\n   Description: ${c.description}`;
+        }
         if (c.guideline) {
           desc += `\n   Identification Guidelines & Cues: ${c.guideline}`;
         }
@@ -357,12 +361,29 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
    * @param ocrText The text extracted from the document
    * @param field The fields to extract
    */
-  async extractFields(ocrText: string, field: string[]): Promise<FieldExtractionResult[]> {
+  async extractFields(
+    ocrText: string,
+    fields: (string | FieldExtractionRequest)[],
+    documentContext?: string,
+  ): Promise<FieldExtractionResult[]> {
     this.logger.log('Extracting fields using Bedrock');
 
-    const prompt = `You are an AI data extractor. Extract the following fields from the document text: ${field.join(', ')}.
+    const fieldNames = fields.map((f) => (typeof f === 'string' ? f : f.name));
+    const fieldDescriptions = fields
+      .filter((f): f is FieldExtractionRequest => typeof f !== 'string' && !!f.description)
+      .map((f) => `- ${f.name}: ${f.description}`)
+      .join('\n    ');
+
+    const contextSection = documentContext
+      ? `\n    Context about this document:\n    ${documentContext}\n`
+      : '';
+    const fieldDescriptionsSection = fieldDescriptions
+      ? `\n    Field Guidelines:\n    ${fieldDescriptions}\n`
+      : '';
+
+    const prompt = `You are an AI data extractor. Extract the following fields from the document text: ${fieldNames.join(', ')}.
     If a field is not found in the text, its value should be null.
-    
+    ${contextSection}${fieldDescriptionsSection}
     Document text:
     ${ocrText}
     
@@ -405,22 +426,23 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
    * Internal method to invoke Bedrock model and parse JSON.
    */
   private async _invokeModel(prompt: string): Promise<any> {
-    const payload = this.modelFamily === 'nova'
-      ? {
-          messages: [{ role: 'user', content: [{ text: prompt }] }],
-          inferenceConfig: { maxTokens: 1000, temperature: 0 },
-        }
-      : {
-          anthropic_version: 'bedrock-2023-05-31',
-          max_tokens: 1000,
-          messages: [
-            {
-              role: 'user',
-              content: [{ type: 'text', text: prompt }],
-            },
-          ],
-          temperature: 0,
-        };
+    const payload =
+      this.modelFamily === 'nova'
+        ? {
+            messages: [{ role: 'user', content: [{ text: prompt }] }],
+            inferenceConfig: { maxTokens: 1000, temperature: 0 },
+          }
+        : {
+            anthropic_version: 'bedrock-2023-05-31',
+            max_tokens: 1000,
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'text', text: prompt }],
+              },
+            ],
+            temperature: 0,
+          };
 
     const command = new InvokeModelCommand({
       modelId: this.modelId,
@@ -433,9 +455,11 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     const responseBody = new TextDecoder().decode(response.body);
     const parsedBody = JSON.parse(responseBody);
 
-    const textContent = this.modelFamily === 'nova'
-      ? parsedBody.output?.message?.content?.find((content: { text?: string }) => content.text)?.text || ''
-      : parsedBody.content?.[0]?.text || '';
+    const textContent =
+      this.modelFamily === 'nova'
+        ? parsedBody.output?.message?.content?.find((content: { text?: string }) => content.text)
+            ?.text || ''
+        : parsedBody.content?.[0]?.text || '';
 
     if (!textContent) {
       throw new Error(`Bedrock ${this.modelFamily} response did not contain text content`);
