@@ -76,7 +76,7 @@ export default class DocumentEntity extends LineEntity {
   classificationTier?: 'HIGH' | 'MEDIUM' | 'LOW' | null;
 
   @Column({ name: 'ClassificationReviewStatus', type: 'varchar', length: 30, nullable: true })
-  classificationReviewStatus?: 'AUTO_ACCEPTED' | 'MANUAL_REVIEW' | 'UNREADABLE' | null;
+  classificationReviewStatus?: 'AUTO_ACCEPTED' | 'MANUAL_REVIEW' | 'UNREADABLE' | 'PINNED' | null;
 
   @Column({ name: 'ClassificationReviewReason', type: 'nvarchar', nullable: true })
   classificationReviewReason?: string | null;

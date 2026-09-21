@@ -5,46 +5,36 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Job, Queue } from 'bullmq';
 import { randomUUID } from 'node:crypto';
 import { IsNull, Repository } from 'typeorm';
-import { formatOcrUnreadableAuditMessage } from '../../../shared/common/audit-message.util.js';
-import {
-  getOcrFailureMetadata,
-  getOcrProcessingFailureMetadata,
-} from '../../../shared/common/ocr-failure.util.js';
 import {
   OCR_BATCH_QUEUE,
   OCR_LOW_CONFIDENCE_THRESHOLD,
-  OCR_MODULE_NAME,
   OCR_PROCESSING_FAILURE_PREFIX,
   OCR_PROCESSING_QUEUE,
-  OCRAuditAction,
   OCRFailureReason,
   OCRHistoryStatus,
-  OCRStatus,
 } from '../../../shared/common/ocr-enums.js';
-import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
 import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { getPermanentTextractFailureReason } from '../../../shared/infrastructure/aws/textract-error.util.js';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
-import { OcrPipelineService } from '../../ocr/services/ocr-pipeline.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import OCRRequestHistoryEntity from '../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
-import { IPdfSplitterService } from '../../../shared/utils/pdf-splitter.service.abstract.js';
 import { IPdfMergeService } from '../../../shared/utils/pdf-merge.service.abstract.js';
+import { IPdfSplitterService } from '../../../shared/utils/pdf-splitter.service.abstract.js';
 import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
+import { OcrPipelineService } from '../../ocr/services/ocr-pipeline.service.js';
 import { BatchUploadJobData, OcrJobData } from '../ocr-queue.constants.js';
 
-
+import { DocumentConversionService } from '../../../shared/utils/document-conversion.service.js';
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
 import { DocumentRoutingNotificationService } from '../services/document-routing-notification.service.js';
 import { ParentOcrCompletionService } from '../services/parent-ocr-completion.service.js';
-import { DocumentConversionService } from '../../../shared/utils/document-conversion.service.js';
 
 interface LocalPageMapping {
   globalPage: number;
@@ -90,7 +80,7 @@ export class BatchUploadProcessor extends WorkerHost {
 
   async process(job: Job<BatchUploadJobData>): Promise<any> {
     const { transactionId, transactionServiceId, serviceId: initialServiceId, files } = job.data;
-    
+
     // Default to backwards compatibility
     const jobFiles = files || [
       {
@@ -101,28 +91,54 @@ export class BatchUploadProcessor extends WorkerHost {
       },
     ];
 
-    this.logger.log(`Processing batch upload for transactionId=${transactionId}, ${jobFiles.length} file(s)`);
+    this.logger.log(
+      `Processing batch upload for transactionId=${transactionId}, ${jobFiles.length} file(s)`,
+    );
 
     let resolvedServiceId = initialServiceId || null;
     if (!resolvedServiceId && transactionServiceId) {
-      const txService = await this.transactionServiceRepo.findOne({ where: { id: transactionServiceId, deletedDate: IsNull() } });
+      const txService = await this.transactionServiceRepo.findOne({
+        where: { id: transactionServiceId, deletedDate: IsNull() },
+      });
       if (txService?.serviceId) resolvedServiceId = txService.serviceId;
     }
     if (!resolvedServiceId && transactionId) {
-      const txService = await this.transactionServiceRepo.findOne({ where: { transactionId, deletedDate: IsNull() } });
+      const txService = await this.transactionServiceRepo.findOne({
+        where: { transactionId, deletedDate: IsNull() },
+      });
       if (txService?.serviceId) resolvedServiceId = txService.serviceId;
     }
 
     try {
       // 1. Download, Convert & Extract Text across all files
-      const { sourceBuffers, globalPageTexts, pageMapping } = await this.downloadAndExtractText(job, jobFiles);
+      const { sourceBuffers, globalPageTexts, pageMapping } = await this.downloadAndExtractText(
+        job,
+        jobFiles,
+      );
 
       // 2. Classify global pages
-      const transaction = await this.transactionRepo.findOne({ where: { id: transactionId, deletedDate: IsNull() }, relations: ['user'] });
-      const splitGroups = await this.groupAndValidatePages(globalPageTexts, sourceBuffers, resolvedServiceId, transaction, jobFiles);
+      const transaction = await this.transactionRepo.findOne({
+        where: { id: transactionId, deletedDate: IsNull() },
+        relations: ['user'],
+      });
+      const splitGroups = await this.groupAndValidatePages(
+        globalPageTexts,
+        sourceBuffers,
+        resolvedServiceId,
+        transaction,
+        jobFiles,
+        job.data.documentId,
+      );
 
       // 3. Stitch and save groups
-      const createdDocuments = await this.stitchAndSaveGroups(splitGroups, sourceBuffers, pageMapping, job, resolvedServiceId, transaction);
+      const createdDocuments = await this.stitchAndSaveGroups(
+        splitGroups,
+        sourceBuffers,
+        pageMapping,
+        job,
+        resolvedServiceId,
+        transaction,
+      );
 
       try {
         await this.parentOcrCompletionService.completeParentIfReady({
@@ -131,7 +147,9 @@ export class BatchUploadProcessor extends WorkerHost {
           transactionId,
         });
       } catch (error: any) {
-        this.logger.error(`Failed to finalize composite parent status: parentId=${job.data.documentId || 'unknown'}, error=${error.message}`);
+        this.logger.error(
+          `Failed to finalize composite parent status: parentId=${job.data.documentId || 'unknown'}, error=${error.message}`,
+        );
       }
 
       return {
@@ -140,7 +158,10 @@ export class BatchUploadProcessor extends WorkerHost {
         documentIds: createdDocuments.map((d) => d.id),
       };
     } catch (error: any) {
-      const isNonRecoverable = Boolean(getPermanentTextractFailureReason(error)) || error.message?.includes('unreadable') || error.message?.includes('reading \'node\'');
+      const isNonRecoverable =
+        Boolean(getPermanentTextractFailureReason(error)) ||
+        error.message?.includes('unreadable') ||
+        error.message?.includes("reading 'node'");
       await this.handleProcessingError(error, job);
       if (isNonRecoverable) {
         return { success: false, reason: error.message };
@@ -149,7 +170,11 @@ export class BatchUploadProcessor extends WorkerHost {
     }
   }
 
-  private async downloadAndExtractText(job: Job<BatchUploadJobData>, files: { s3Key: string; fileName: string; fileType: string }[]) {
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 24 to the 15 allowed. [+11 locations]sonarqube(typescript:S3776)
+  private async downloadAndExtractText(
+    job: Job<BatchUploadJobData>,
+    files: { s3Key: string; fileName: string; fileType: string }[],
+  ) {
     const sourceBuffers: Buffer[] = [];
     const globalPageTexts: { pageNumber: number; text: string }[] = [];
     const pageMapping: LocalPageMapping[] = [];
@@ -160,12 +185,27 @@ export class BatchUploadProcessor extends WorkerHost {
       const rawFileBuffer = await this.s3Service.downloadFile(file.s3Key);
 
       const fileExtension = file.fileName.split('.').pop()?.toLowerCase() || '';
-      const officeExtensions = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'rtf']);
-      
+      const officeExtensions = new Set([
+        'doc',
+        'docx',
+        'xls',
+        'xlsx',
+        'ppt',
+        'pptx',
+        'txt',
+        'csv',
+        'rtf',
+      ]);
+
       if (!officeExtensions.has(fileExtension)) {
-        const unreadableCheck = this.validationService.detectUnreadableConditions(rawFileBuffer, file.fileName, file.fileType);
+        const unreadableCheck = this.validationService.detectUnreadableConditions(
+          rawFileBuffer,
+          file.fileName,
+          file.fileType,
+        );
         if (!unreadableCheck.isReadable) {
-          const failureReason = unreadableCheck.failureReason || OCRFailureReason.UNSUPPORTED_CONTENT;
+          const failureReason =
+            unreadableCheck.failureReason || OCRFailureReason.UNSUPPORTED_CONTENT;
           await this.handleUnreadableBatchDocument(job, file.fileName, file.s3Key, failureReason);
           throw new Error(`File ${file.fileName} unreadable: ${failureReason}`);
         }
@@ -173,9 +213,13 @@ export class BatchUploadProcessor extends WorkerHost {
 
       let fileBuffer: Buffer;
       try {
-        fileBuffer = await this.documentConversionService.convertToPdf(rawFileBuffer, file.fileName);
+        fileBuffer = await this.documentConversionService.convertToPdf(
+          rawFileBuffer,
+          file.fileName,
+        );
       } catch (conversionError: any) {
-        const failureReason = getPermanentTextractFailureReason(conversionError) || OCRFailureReason.CORRUPTED_FILE;
+        const failureReason =
+          getPermanentTextractFailureReason(conversionError) || OCRFailureReason.CORRUPTED_FILE;
         await this.handleUnreadableBatchDocument(job, file.fileName, file.s3Key, failureReason);
         throw new Error(`Conversion failed for ${file.fileName}: ${failureReason}`);
       }
@@ -184,18 +228,28 @@ export class BatchUploadProcessor extends WorkerHost {
 
       const isRawImage = /\.(png|jpe?g|webp|bmp|tiff?)$/i.test(file.fileName);
       const ocrBuffer = isRawImage ? rawFileBuffer : fileBuffer;
-      
+
       let ocrResult;
       try {
-        ocrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(ocrBuffer, file.fileName, file.s3Key);
+        ocrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(
+          ocrBuffer,
+          file.fileName,
+          file.s3Key,
+        );
       } catch (error: any) {
         const failureReason = getPermanentTextractFailureReason(error) || error.message;
         await this.handleUnreadableBatchDocument(job, file.fileName, file.s3Key, failureReason);
         throw error;
       }
 
-      if (!ocrResult?.text || ocrResult.text.trim().length === 0 || Number(ocrResult.confidence || 0) < OCR_LOW_CONFIDENCE_THRESHOLD) {
-        const failureReason = !ocrResult?.text ? OCRFailureReason.TEXT_EXTRACTION_FAILED : OCRFailureReason.UNREADABLE_SCAN;
+      if (
+        !ocrResult?.text ||
+        ocrResult.text.trim().length === 0 ||
+        Number(ocrResult.confidence || 0) < OCR_LOW_CONFIDENCE_THRESHOLD
+      ) {
+        const failureReason = !ocrResult?.text
+          ? OCRFailureReason.TEXT_EXTRACTION_FAILED
+          : OCRFailureReason.UNREADABLE_SCAN;
         await this.handleUnreadableBatchDocument(job, file.fileName, file.s3Key, failureReason);
         throw new Error(failureReason);
       }
@@ -208,13 +262,17 @@ export class BatchUploadProcessor extends WorkerHost {
       }
 
       const localPages = Array.from(pagesMap.entries()).sort((a, b) => a[0] - b[0]);
-      
+
       // We assume local page numbers from OCR are 1-based, we'll map them 0-based for pdf-lib
       for (const [localPage1Based, text] of localPages) {
         const localPage0Based = localPage1Based - 1;
         // Send 1-based page numbers to Bedrock so it correctly returns 1-based pages
         globalPageTexts.push({ pageNumber: globalPageCounter + 1, text });
-        pageMapping.push({ globalPage: globalPageCounter, sourceIndex: i, localPage: localPage0Based });
+        pageMapping.push({
+          globalPage: globalPageCounter,
+          sourceIndex: i,
+          localPage: localPage0Based,
+        });
         globalPageCounter++;
       }
     }
@@ -222,16 +280,64 @@ export class BatchUploadProcessor extends WorkerHost {
     return { sourceBuffers, globalPageTexts, pageMapping };
   }
 
-  private async groupAndValidatePages(globalPageTexts: any[], sourceBuffers: Buffer[], serviceId: string | null, transaction: TransactionEntity | null, jobFiles?: any[]) {
-    const buyerFullName = transaction?.user ? `${transaction.user.firstName || ''} ${transaction.user.lastName || ''}`.trim() : '';
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 26 to the 15 allowed. [+18 locations]sonarqube(typescript:S3776)
+  private async groupAndValidatePages(
+    globalPageTexts: any[],
+    sourceBuffers: Buffer[],
+    serviceId: string | null,
+    transaction: TransactionEntity | null,
+    jobFiles?: any[],
+    parentDocumentId?: string | null,
+  ) {
+    const buyerFullName = transaction?.user
+      ? `${transaction.user.firstName || ''} ${transaction.user.lastName || ''}`.trim()
+      : '';
 
-    const groups = await this.classificationService.classifyMultiPageDocument(globalPageTexts, serviceId || '', {
-      buyerName: buyerFullName || undefined,
-      applicantName: buyerFullName || undefined,
-      transactionNumber: transaction?.transactionNumber || undefined,
-      ocrConfidence: 0.99, // aggregated confidence
-      fileName: jobFiles?.map(f => f.fileName).join(', ') || 'composite_batch',
-    });
+    let isClassificationEnabled = true;
+    let pinnedRequirementId: string | null = null;
+    let pinnedRequirementName: string | null = null;
+
+    if (parentDocumentId) {
+      const parentDoc = await this.documentRepo.findOne({
+        where: { id: parentDocumentId, deletedDate: IsNull() },
+        relations: ['requirement'],
+      });
+      if (parentDoc?.requirement && !parentDoc.requirement.isClassificationEnabled) {
+        isClassificationEnabled = false;
+        pinnedRequirementId = parentDoc.requirement.id;
+        pinnedRequirementName = parentDoc.requirement.name;
+      }
+    }
+
+    let groups: any[] = [];
+    if (isClassificationEnabled) {
+      groups = await this.classificationService.classifyMultiPageDocument(
+        globalPageTexts,
+        serviceId || '',
+        {
+          buyerName: buyerFullName || undefined,
+          applicantName: buyerFullName || undefined,
+          transactionNumber: transaction?.transactionNumber || undefined,
+          ocrConfidence: 0.99, // aggregated confidence
+          fileName: jobFiles?.map((f) => f.fileName).join(', ') || 'composite_batch',
+        },
+      );
+    } else {
+      // Bypass classification: lump all pages into a single group under the pinned requirement
+      groups = [
+        {
+          requirementName: pinnedRequirementName,
+          requirementId: pinnedRequirementId,
+          pages: Array.from({ length: globalPageTexts.length }, (_, i) => i + 1), // 1-based index as expected by loop below
+          confidence: null,
+          confidenceTier: null,
+          resolutionMethod: 'PINNED',
+          evidenceCategory: 'USER_PINNED',
+          requiresManualReview: false,
+          reviewReason: 'Classification disabled for this requirement.',
+        },
+      ];
+    }
 
     // We must validate that the global pages returned by AI are within bounds
     const totalGlobalPages = globalPageTexts.length;
@@ -241,7 +347,13 @@ export class BatchUploadProcessor extends WorkerHost {
     for (const g of groups) {
       const rawPages = Array.isArray(g.pages) ? g.pages : [];
       // AI returns 1-based indices, convert to 0-based
-      const validGroupPages = Array.from(new Set(rawPages.map((p) => (typeof p === 'number' ? p - 1 : Number.NaN)).filter((p) => Number.isInteger(p) && p >= 0 && p < totalGlobalPages))).sort((a, b) => a - b);
+      const validGroupPages: number[] = Array.from(
+        new Set<number>(
+          rawPages
+            .map((p: any) => (typeof p === 'number' ? p - 1 : Number.NaN))
+            .filter((p: number) => Number.isInteger(p) && p >= 0 && p < totalGlobalPages),
+        ),
+      ).sort((a: number, b: number) => a - b);
 
       if (validGroupPages.length === 0) continue;
 
@@ -292,18 +404,29 @@ export class BatchUploadProcessor extends WorkerHost {
     return sanitizedGroups;
   }
 
-  private async stitchAndSaveGroups(groups: any[], sourceBuffers: Buffer[], pageMapping: LocalPageMapping[], job: Job<BatchUploadJobData>, serviceId: string | null, transaction: TransactionEntity | null) {
+  private async stitchAndSaveGroups(
+    groups: any[],
+    sourceBuffers: Buffer[],
+    pageMapping: LocalPageMapping[],
+    job: Job<BatchUploadJobData>,
+    serviceId: string | null,
+    transaction: TransactionEntity | null,
+  ) {
     const createdDocuments: DocumentEntity[] = [];
     const { transactionId, transactionServiceId, userId, documentId } = job.data;
-    
-    const applicantName = transaction?.user ? `${transaction.user.firstName || ''}_${transaction.user.lastName || ''}`.trim().toLowerCase() : 'applicant';
 
-    for (let i = 0; i < groups.length; i++) {
-      const groupInfo = groups[i];
-      
+    const applicantName = transaction?.user
+      ? `${transaction.user.firstName || ''}_${transaction.user.lastName || ''}`
+          .trim()
+          .toLowerCase()
+      : 'applicant';
+
+    for (const element of groups) {
+      const groupInfo = element;
+
       // Map global pages to local page references
       const pageReferences = groupInfo.pages.map((globalPage: number) => {
-        const mapping = pageMapping.find(m => m.globalPage === globalPage);
+        const mapping = pageMapping.find((m) => m.globalPage === globalPage);
         if (!mapping) throw new Error(`Missing page mapping for global page ${globalPage}`);
         return { sourceIndex: mapping.sourceIndex, localPageIndex: mapping.localPage };
       });
@@ -314,7 +437,9 @@ export class BatchUploadProcessor extends WorkerHost {
       // Save to S3
       let requirement: RequirementEntity | null = null;
       if (groupInfo.requirementId) {
-        requirement = await this.requirementRepo.findOne({ where: { id: groupInfo.requirementId, deletedDate: IsNull() } });
+        requirement = await this.requirementRepo.findOne({
+          where: { id: groupInfo.requirementId, deletedDate: IsNull() },
+        });
       }
 
       const formattedFileName = generateFileNameFromFormat(
@@ -336,42 +461,55 @@ export class BatchUploadProcessor extends WorkerHost {
 
       let finalCategory = groupInfo.requirementId ? 'REQUIREMENT' : 'OTHER_FILES';
       let finalRequirementId = groupInfo.requirementId || null;
+      const finalRequirement = finalRequirementId ? 'AUTO_ACCEPTED' : null;
       let notes: string | null = null;
       let wasRerouted = Boolean(groupInfo.requiresManualReview);
       let rerouteReason = groupInfo.reviewReason || null;
-      if (groupInfo.requiresManualReview) notes = rerouteReason || 'Classification requires manual review.';
+      if (groupInfo.requiresManualReview)
+        notes = rerouteReason || 'Classification requires manual review.';
 
       const contentHash = this.requirementDocumentGuardService.hashContent(mergedPdfBuffer);
-      
-      const createDocument = (repository: Repository<DocumentEntity>) => repository.create({
-        fileURL: splitKey,
-        category: finalCategory,
-        userId,
-        fileSize: mergedPdfBuffer.length,
-        originalFileName: formattedFileName,
-        contentHash,
-        transactionId,
-        transactionServiceId: transactionServiceId || null,
-        requirementId: finalRequirementId,
-        parentDocumentId: documentId || null,
-        type: 'application/pdf',
-        isOCR: true,
-        ocrProcessed: finalRequirementId === null,
-        ocrText: '',
-        ocrConfidence: 0,
-        classificationConfidence: groupInfo.confidence,
-        classificationTier: groupInfo.confidenceTier,
-        classificationReviewStatus: groupInfo.requiresManualReview ? 'MANUAL_REVIEW' : finalRequirementId ? 'AUTO_ACCEPTED' : null,
-        classificationReviewReason: rerouteReason,
-        ocrProcessFailedReason: null,
-        notes,
-        ocrProcessedDate: new Date(),
-      });
+
+      const createDocument = (repository: Repository<DocumentEntity>) =>
+        repository.create({
+          fileURL: splitKey,
+          category: finalCategory,
+          userId,
+          fileSize: mergedPdfBuffer.length,
+          originalFileName: formattedFileName,
+          contentHash,
+          transactionId,
+          transactionServiceId: transactionServiceId || null,
+          requirementId: finalRequirementId,
+          parentDocumentId: documentId || null,
+          type: 'application/pdf',
+          isOCR: true,
+          ocrProcessed: finalRequirementId === null,
+          ocrText: '',
+          ocrConfidence: 0,
+          classificationConfidence: groupInfo.confidence,
+          classificationTier: groupInfo.confidenceTier,
+          classificationReviewStatus: groupInfo.requiresManualReview
+            ? 'MANUAL_REVIEW'
+            : finalRequirement,
+          classificationReviewReason: rerouteReason,
+          ocrProcessFailedReason: null,
+          notes,
+          ocrProcessedDate: new Date(),
+        });
 
       let savedDoc: DocumentEntity;
       if (finalRequirementId) {
         const guarded = await this.requirementDocumentGuardService.withAssignmentGuard(
-          { transactionId, transactionServiceId, requirementId: finalRequirementId, fileName: formattedFileName, fileSize: mergedPdfBuffer.length, contentHash, source: 'COMPOSITE_UPLOAD' },
+          {
+            transactionId,
+            transactionServiceId,
+            requirementId: finalRequirementId,
+            fileName: formattedFileName,
+            fileSize: mergedPdfBuffer.length,
+            contentHash,
+            source: 'COMPOSITE_UPLOAD',
+          },
           async (decision, manager) => {
             if (!decision.allowed) {
               finalCategory = 'OTHER_FILES';
@@ -380,7 +518,9 @@ export class BatchUploadProcessor extends WorkerHost {
               rerouteReason = decision.message || 'Requirement assignment rejected.';
               notes = rerouteReason;
             }
-            return manager.getRepository(DocumentEntity).save(createDocument(manager.getRepository(DocumentEntity)));
+            return manager
+              .getRepository(DocumentEntity)
+              .save(createDocument(manager.getRepository(DocumentEntity)));
           },
         );
         savedDoc = guarded.result;
@@ -426,7 +566,8 @@ export class BatchUploadProcessor extends WorkerHost {
   }
 
   private async handleProcessingError(error: any, job: Job<BatchUploadJobData>) {
-    const isNonRecoverable = Boolean(getPermanentTextractFailureReason(error)) || error.message?.includes('unreadable');
+    const isNonRecoverable =
+      Boolean(getPermanentTextractFailureReason(error)) || error.message?.includes('unreadable');
     const maxAttempts = Number(job.opts?.attempts || 1);
     const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts || isNonRecoverable;
 
@@ -434,8 +575,12 @@ export class BatchUploadProcessor extends WorkerHost {
       try {
         await this.documentRepo.update(job.data.documentId, {
           ocrProcessed: isFinalAttempt,
-          ocrProcessFailedReason: isFinalAttempt ? `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message || 'Batch splitting failed'}` : null,
-          notes: isFinalAttempt ? 'OCR - Processing Failed' : `OCR - Retrying (${(job.attemptsMade || 0) + 1}/${maxAttempts})`,
+          ocrProcessFailedReason: isFinalAttempt
+            ? `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message || 'Batch splitting failed'}`
+            : null,
+          notes: isFinalAttempt
+            ? 'OCR - Processing Failed'
+            : `OCR - Retrying (${(job.attemptsMade || 0) + 1}/${maxAttempts})`,
           ...(isFinalAttempt ? { ocrProcessedDate: new Date() } : {}),
         });
       } catch (dbErr: any) {
@@ -444,8 +589,13 @@ export class BatchUploadProcessor extends WorkerHost {
     }
   }
 
-  private async handleUnreadableBatchDocument(job: Job<BatchUploadJobData>, fileName: string, s3Key: string, failureReason: string): Promise<void> {
-    const { documentId, userId, transactionId } = job.data;
+  private async handleUnreadableBatchDocument(
+    job: Job<BatchUploadJobData>,
+    fileName: string,
+    s3Key: string,
+    failureReason: string,
+  ): Promise<void> {
+    const { documentId, userId } = job.data;
     if (!documentId) return;
 
     await this.documentRepo.update(documentId, {

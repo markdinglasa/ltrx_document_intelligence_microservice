@@ -126,6 +126,7 @@ export class OcrProcessor extends WorkerHost {
 
     let activeRequirementId = sanitizeGuid(initialRequirementId);
     let requirementName = 'Unknown Requirement';
+    let isClassificationEnabled = true;
 
     if (activeRequirementId && isValidGuid(activeRequirementId)) {
       const req = await this.requirementRepo.findOne({
@@ -133,6 +134,7 @@ export class OcrProcessor extends WorkerHost {
       });
       if (req) {
         requirementName = req.name;
+        isClassificationEnabled = req.isClassificationEnabled;
       }
     }
 
@@ -249,6 +251,29 @@ export class OcrProcessor extends WorkerHost {
       let classificationResolutionMethod: string | undefined;
       let classificationReviewReason: string | undefined;
       let classificationReviewRequirementName: string | undefined;
+
+      if (activeRequirementId && !isClassificationEnabled) {
+        // Bypass classification completely and pin it
+        await this.documentRepo.update(documentId, {
+          classificationReviewStatus: 'PINNED',
+          classificationReviewReason: 'Classification disabled for this requirement.',
+        });
+
+        await this.classificationAuditService.logClassification({
+          documentId,
+          transactionId,
+          serviceId: resolvedServiceId,
+          requirementId: activeRequirementId,
+          requirementName,
+          confidence: null,
+          confidenceTier: null,
+          resolutionMethod: 'PINNED',
+          evidenceCategory: 'USER_PINNED',
+          preprocessingApplied,
+          wasRerouted: false,
+          requiresManualReview: false,
+        });
+      }
 
       if (!activeRequirementId && resolvedServiceId && isValidGuid(resolvedServiceId)) {
         const applicantName = [transaction?.user?.firstName, transaction?.user?.lastName]

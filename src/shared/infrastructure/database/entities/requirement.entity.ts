@@ -92,6 +92,15 @@ export default class RequirementEntity extends BaseEntity {
   })
   classificationPrompt?: string | null;
 
+  @Column({
+    name: 'IsClassificationEnabled',
+    type: 'bit',
+    nullable: false,
+    default: true,
+    comment: 'If false, OCR microservice bypasses classification for documents uploaded against this requirement.',
+  })
+  isClassificationEnabled!: boolean;
+
   @OneToMany(() => ServiceChecklistEntity, (serviceChecklist) => serviceChecklist.requirement, {
     eager: false,
   })
