@@ -316,8 +316,12 @@ export class BatchUploadProcessor extends WorkerHost {
 
     if (resolvedRequirement) {
       const rawVal = resolvedRequirement.isClassificationEnabled as any;
-      const isClassificationEnabledFromDb = rawVal === true || rawVal === 1 || rawVal === '1' || (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
-      
+      const isClassificationEnabledFromDb =
+        rawVal === true ||
+        rawVal === 1 ||
+        rawVal === '1' ||
+        (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
+
       if (!isClassificationEnabledFromDb) {
         isClassificationEnabled = false;
         pinnedRequirementId = resolvedRequirement.id;
@@ -512,6 +516,8 @@ export class BatchUploadProcessor extends WorkerHost {
           ocrProcessFailedReason: null,
           notes,
           ocrProcessedDate: new Date(),
+          createdDate: new Date(),
+          updatedDate: null,
         });
 
       let savedDoc: DocumentEntity;

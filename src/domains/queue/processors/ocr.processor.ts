@@ -129,7 +129,11 @@ export class OcrProcessor extends WorkerHost {
       if (req) {
         requirementName = req.name;
         const rawVal = req.isClassificationEnabled as any;
-        isClassificationEnabled = rawVal === true || rawVal === 1 || rawVal === '1' || (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
+        isClassificationEnabled =
+          rawVal === true ||
+          rawVal === 1 ||
+          rawVal === '1' ||
+          (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
       }
     }
 
@@ -428,6 +432,7 @@ export class OcrProcessor extends WorkerHost {
                 classificationReviewReason: decision.message,
                 notes: decision.message,
                 ocrProcessedDate: new Date(),
+                updatedDate: new Date(),
               });
             }
             return decision;
