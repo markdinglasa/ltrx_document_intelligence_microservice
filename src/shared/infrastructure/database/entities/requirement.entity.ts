@@ -96,7 +96,7 @@ export default class RequirementEntity extends BaseEntity {
     name: 'IsClassificationEnabled',
     type: 'bit',
     nullable: false,
-    default: true,
+    default: false,
     comment:
       'If false, OCR microservice bypasses classification for documents uploaded against this requirement.',
   })
