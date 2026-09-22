@@ -107,7 +107,7 @@ export class ClassificationService extends IClassificationService {
 
       for (const item of checklists || []) {
         const req = item.requirement;
-        if (req && (!req.type || req.type === 'DOCUMENT') && req.isActive) {
+        if (req && (!req.type || req.type === 'DOCUMENT') && (req.isActive === true || req.isActive === 1 || (Buffer.isBuffer(req.isActive) && req.isActive[0] === 1))) {
           const reqId = sanitizeGuid(req.id);
           if (reqId && !candidateMap.has(reqId)) {
             const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
@@ -145,7 +145,7 @@ export class ClassificationService extends IClassificationService {
           if (
             requirement &&
             (!requirement.type || requirement.type === 'DOCUMENT') &&
-            requirement.isActive
+            (requirement.isActive === true || requirement.isActive === 1 || (Buffer.isBuffer(requirement.isActive) && requirement.isActive[0] === 1))
           ) {
             const prompt =
               requirement.classificationPrompt || getDefaultPromptForRequirement(requirement.name);

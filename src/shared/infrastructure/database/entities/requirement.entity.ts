@@ -1,7 +1,7 @@
-export type RequirementType = "DOCUMENT" | "INFORMATION";
+export type RequirementType = 'DOCUMENT' | 'INFORMATION';
 
-import { ENTITY } from '../models/general-model';
 import { Column, Entity, OneToMany } from 'typeorm';
+import { ENTITY } from '../models/general-model';
 import DocumentEntity from './document.entity';
 import { BaseEntity } from './general.entity';
 import RequirementMappingEntity from './requirement-mapping.entity';
@@ -22,7 +22,7 @@ export default class RequirementEntity extends BaseEntity {
   type!: RequirementType;
 
   @Column({ name: 'IsActive', type: 'bit', nullable: false, default: true })
-  isActive!: boolean;
+  isActive!: boolean | number;
 
   //@Column({ name: 'IsRequired', type: 'bit', nullable: false, default: false })
   isRequired?: boolean;
@@ -97,7 +97,8 @@ export default class RequirementEntity extends BaseEntity {
     type: 'bit',
     nullable: false,
     default: true,
-    comment: 'If false, OCR microservice bypasses classification for documents uploaded against this requirement.',
+    comment:
+      'If false, OCR microservice bypasses classification for documents uploaded against this requirement.',
   })
   isClassificationEnabled!: boolean;
 

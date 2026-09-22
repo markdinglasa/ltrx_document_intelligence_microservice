@@ -11,12 +11,8 @@ import {
   formatOcrUnreadableAuditMessage,
 } from '../../../shared/common/audit-message.util.js';
 import {
-  getOcrFailureMetadata,
-  getOcrProcessingFailureMetadata,
-} from '../../../shared/common/ocr-failure.util.js';
-import {
-  OCR_MODULE_NAME,
   OCR_LOW_CONFIDENCE_THRESHOLD,
+  OCR_MODULE_NAME,
   OCR_PROCESSING_FAILURE_PREFIX,
   OCR_PROCESSING_QUEUE,
   OCRAuditAction,
@@ -24,11 +20,14 @@ import {
   OCRHistoryStatus,
   OCRStatus,
 } from '../../../shared/common/ocr-enums.js';
+import {
+  getOcrFailureMetadata,
+  getOcrProcessingFailureMetadata,
+} from '../../../shared/common/ocr-failure.util.js';
 import { AuditTrailStatus } from '../../../shared/common/status.js';
 import { AuditTrailService } from '../../../shared/contracts/audit-trail.service.abstract.js';
 import { S3Service } from '../../../shared/infrastructure/aws/s3.service.js';
 import { getPermanentTextractFailureReason } from '../../../shared/infrastructure/aws/textract-error.util.js';
-import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import OCRRequestHistoryEntity from '../../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
@@ -36,17 +35,15 @@ import TransactionServiceEntity from '../../../shared/infrastructure/database/en
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
-import { DocumentImagePreprocessorService } from '../../ocr/services/document-image-preprocessor.service.js';
-import { IdLayoutAnalysisService } from '../../ocr/services/id-layout-analysis.service.js';
-import { OcrPipelineService } from '../../ocr/services/ocr-pipeline.service.js';
 import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
+import { OcrPipelineService } from '../../ocr/services/ocr-pipeline.service.js';
 import { RequirementDocumentGuardService } from '../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../validation/services/validation.service.js';
+import { OcrJobData } from '../ocr-queue.constants.js';
 import { DocumentRoutingNotificationService } from '../services/document-routing-notification.service.js';
 import { ParentOcrCompletionService } from '../services/parent-ocr-completion.service.js';
-import { OcrJobData } from '../ocr-queue.constants.js';
 
 @Processor(OCR_PROCESSING_QUEUE)
 export class OcrProcessor extends WorkerHost {
@@ -54,9 +51,6 @@ export class OcrProcessor extends WorkerHost {
 
   constructor(
     private readonly s3Service: S3Service,
-    private readonly textractService: TextractService,
-    private readonly documentImagePreprocessorService: DocumentImagePreprocessorService,
-    private readonly idLayoutAnalysisService: IdLayoutAnalysisService,
     private readonly ocrPipelineService: OcrPipelineService,
     private readonly validationService: ValidationService,
     private readonly requirementDocumentGuardService: RequirementDocumentGuardService,
@@ -134,7 +128,8 @@ export class OcrProcessor extends WorkerHost {
       });
       if (req) {
         requirementName = req.name;
-        isClassificationEnabled = req.isClassificationEnabled;
+        const rawVal = req.isClassificationEnabled as any;
+        isClassificationEnabled = rawVal === true || rawVal === 1 || rawVal === '1' || (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
       }
     }
 
@@ -173,7 +168,11 @@ export class OcrProcessor extends WorkerHost {
       let ocrResult;
       let preprocessingApplied = false;
       try {
-        const layoutOcrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(fileBuffer, fileName, s3Key);
+        const layoutOcrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(
+          fileBuffer,
+          fileName,
+          s3Key,
+        );
         ocrResult = layoutOcrResult;
         preprocessingApplied = layoutOcrResult.preprocessingApplied;
       } catch (ocrError: any) {
@@ -275,7 +274,11 @@ export class OcrProcessor extends WorkerHost {
         });
       }
 
-      if ((!activeRequirementId || isClassificationEnabled) && resolvedServiceId && isValidGuid(resolvedServiceId)) {
+      if (
+        (!activeRequirementId || isClassificationEnabled) &&
+        resolvedServiceId &&
+        isValidGuid(resolvedServiceId)
+      ) {
         const applicantName = [transaction?.user?.firstName, transaction?.user?.lastName]
           .filter((name): name is string => Boolean(name?.trim()))
           .join(' ');

@@ -302,10 +302,15 @@ export class BatchUploadProcessor extends WorkerHost {
         where: { id: parentDocumentId, deletedDate: IsNull() },
         relations: ['requirement'],
       });
-      if (parentDoc?.requirement && !parentDoc.requirement.isClassificationEnabled) {
-        isClassificationEnabled = false;
-        pinnedRequirementId = parentDoc.requirement.id;
-        pinnedRequirementName = parentDoc.requirement.name;
+      if (parentDoc?.requirement) {
+        const rawVal = parentDoc.requirement.isClassificationEnabled as any;
+        const isClassificationEnabledFromDb = rawVal === true || rawVal === 1 || rawVal === '1' || (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
+        
+        if (!isClassificationEnabledFromDb) {
+          isClassificationEnabled = false;
+          pinnedRequirementId = parentDoc.requirement.id;
+          pinnedRequirementName = parentDoc.requirement.name;
+        }
       }
     }
 
