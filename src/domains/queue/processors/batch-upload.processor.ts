@@ -128,6 +128,7 @@ export class BatchUploadProcessor extends WorkerHost {
         transaction,
         jobFiles,
         job.data.documentId,
+        job.data.requirementId,
       );
 
       // 3. Stitch and save groups
@@ -288,6 +289,7 @@ export class BatchUploadProcessor extends WorkerHost {
     transaction: TransactionEntity | null,
     jobFiles?: any[],
     parentDocumentId?: string | null,
+    jobRequirementId?: string | null,
   ) {
     const buyerFullName = transaction?.user
       ? `${transaction.user.firstName || ''} ${transaction.user.lastName || ''}`.trim()
@@ -296,21 +298,30 @@ export class BatchUploadProcessor extends WorkerHost {
     let isClassificationEnabled = true;
     let pinnedRequirementId: string | null = null;
     let pinnedRequirementName: string | null = null;
+    let resolvedRequirement: any = null;
 
-    if (parentDocumentId) {
+    if (jobRequirementId) {
+      resolvedRequirement = await this.requirementRepo.findOne({
+        where: { id: jobRequirementId, deletedDate: IsNull() },
+      });
+    }
+
+    if (!resolvedRequirement && parentDocumentId) {
       const parentDoc = await this.documentRepo.findOne({
         where: { id: parentDocumentId, deletedDate: IsNull() },
         relations: ['requirement'],
       });
-      if (parentDoc?.requirement) {
-        const rawVal = parentDoc.requirement.isClassificationEnabled as any;
-        const isClassificationEnabledFromDb = rawVal === true || rawVal === 1 || rawVal === '1' || (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
-        
-        if (!isClassificationEnabledFromDb) {
-          isClassificationEnabled = false;
-          pinnedRequirementId = parentDoc.requirement.id;
-          pinnedRequirementName = parentDoc.requirement.name;
-        }
+      resolvedRequirement = parentDoc?.requirement;
+    }
+
+    if (resolvedRequirement) {
+      const rawVal = resolvedRequirement.isClassificationEnabled as any;
+      const isClassificationEnabledFromDb = rawVal === true || rawVal === 1 || rawVal === '1' || (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
+      
+      if (!isClassificationEnabledFromDb) {
+        isClassificationEnabled = false;
+        pinnedRequirementId = resolvedRequirement.id;
+        pinnedRequirementName = resolvedRequirement.name;
       }
     }
 

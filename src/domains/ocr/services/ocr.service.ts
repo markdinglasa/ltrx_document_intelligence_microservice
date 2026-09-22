@@ -298,6 +298,7 @@ export class OcrService extends IOcrService {
       transactionServiceId: dto.transactionServiceId || null,
       serviceId: dto.serviceId || null,
       documentId: dto.documentId || null,
+      requirementId: dto.requirementId || null,
       userId: dto.userId,
       files,
       // Keep these for backward compatibility in case some older jobs expect them

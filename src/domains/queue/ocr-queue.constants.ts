@@ -21,6 +21,7 @@ export interface BatchUploadJobData {
   transactionServiceId?: string | null;
   serviceId?: string | null;
   documentId?: string | null;
+  requirementId?: string | null;
   userId: string;
   s3Key?: string;
   fileName?: string;

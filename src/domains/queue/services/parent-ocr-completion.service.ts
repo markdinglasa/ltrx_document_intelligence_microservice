@@ -134,6 +134,8 @@ export class ParentOcrCompletionService {
         ocrProcessFailedReason: null,
         notes: 'OCR - Completed with Warnings',
         ocrProcessedDate: new Date(),
+        category: 'COMPOSITE',
+        requirementId: null,
       });
       await this.documentRoutingNotificationService.publish({
         userId: input.userId,
@@ -158,6 +160,8 @@ export class ParentOcrCompletionService {
       ocrProcessFailedReason: null,
       notes: 'OCR - Completed',
       ocrProcessedDate: new Date(),
+      category: 'COMPOSITE',
+      requirementId: null,
     });
     await this.emitOcrStatus(input.parentDocumentId, input.userId, input.transactionId, parent, {
       status: 'Completed',

@@ -49,6 +49,10 @@ export class ProcessCompositeBatchDto {
   documentId?: string | null;
 
   @IsString()
+  @IsOptional()
+  requirementId?: string | null;
+
+  @IsString()
   @IsNotEmpty()
   userId!: string;
 
