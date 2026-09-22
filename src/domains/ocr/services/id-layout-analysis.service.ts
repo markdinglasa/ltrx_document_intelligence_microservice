@@ -136,6 +136,9 @@ export class IdLayoutAnalysisService {
         const rectangularity = area / (rect.width * rect.height);
         if (rectangularity < 0.7) continue;
 
+        // AWS Textract minimum dimensions are 50x50 pixels
+        if (rect.width < 50 || rect.height < 50) continue;
+
         regions.push({
           rect,
           area,

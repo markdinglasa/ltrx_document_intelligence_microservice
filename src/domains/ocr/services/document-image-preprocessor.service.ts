@@ -52,6 +52,47 @@ export class DocumentImagePreprocessorService {
   }
 
   /**
+   * Compresses an image if it exceeds the 5MB limit for AWS Textract's synchronous API.
+   * Reduces JPEG quality first, then scales down if necessary.
+   */
+  async compressForTextract(fileBuffer: Buffer): Promise<Buffer> {
+    const MAX_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+    if (fileBuffer.length <= MAX_SIZE_BYTES) {
+      return fileBuffer;
+    }
+
+    this.logger.log(`Image exceeds 5MB (${(fileBuffer.length / 1024 / 1024).toFixed(2)}MB), compressing for Textract...`);
+    try {
+      // First attempt: compress as JPEG with reduced quality
+      let compressed = await sharp(fileBuffer)
+        .jpeg({ quality: 80 })
+        .toBuffer();
+
+      if (compressed.length <= MAX_SIZE_BYTES) {
+        return compressed;
+      }
+
+      // Second attempt: scale down dimensions and reduce quality further
+      const metadata = await sharp(compressed).metadata();
+      if (metadata.width) {
+        compressed = await sharp(compressed)
+          .resize({ width: Math.floor(metadata.width * 0.7) })
+          .jpeg({ quality: 70 })
+          .toBuffer();
+      }
+
+      if (compressed.length > MAX_SIZE_BYTES) {
+        this.logger.warn('Image still exceeds 5MB after compression. Textract may reject it.');
+      }
+
+      return compressed;
+    } catch (error: any) {
+      this.logger.warn(`Failed to compress image for Textract: ${error.message}`);
+      return fileBuffer;
+    }
+  }
+
+  /**
    * Probes for `pdftoppm` exactly once and caches the result.
    * When the binary is absent a single WARN is emitted here and never repeated.
    */

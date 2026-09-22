@@ -35,8 +35,8 @@ export class OcrPipelineService {
             const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
             return { ...fallbackResult, preprocessingApplied: false };
           }
-          const fallbackResult = await this.textractService.extractText(fileBuffer);
-          return { ...fallbackResult, preprocessingApplied: false };
+          this.logger.error('PDF rasterization failed and no S3 key provided. Cannot use sync Textract API with PDFs.');
+          throw new Error('PDF rasterization failed and no s3Key provided for async fallback.');
         }
       } catch (error: unknown) {
         this.logger.warn(
@@ -49,12 +49,9 @@ export class OcrPipelineService {
             preprocessingApplied: false,
           };
         }
-        // If no s3Key is provided, try sync extraction (might fail for large PDFs)
-        const fallbackResult = await this.textractService.extractText(fileBuffer);
-        return {
-          ...fallbackResult,
-          preprocessingApplied: false,
-        };
+        // If no s3Key is provided, we cannot fallback to sync API for PDFs
+        this.logger.error('PDF rasterization failed and no S3 key provided. Cannot use sync Textract API with PDFs.');
+        throw new Error('PDF rasterization failed and no s3Key provided for async fallback.');
       }
     } else {
       pages = [fileBuffer];
@@ -79,7 +76,8 @@ export class OcrPipelineService {
 
           // 2. OCR Original
           let originalOcrResult: any = null;
-          originalOcrResult = await this.textractService.extractText(page).catch((error) => {
+          const compressedPage = await this.documentImagePreprocessorService.compressForTextract(page);
+          originalOcrResult = await this.textractService.extractText(compressedPage).catch((error) => {
             this.logger.warn(`OCR failed for original page ${index + 1}: ${error.message}`);
             return null;
           });
@@ -87,8 +85,9 @@ export class OcrPipelineService {
           // 3. OCR Enhanced + Crops
           let enhancedOcrResult: any = null;
           if (preprocessingApplied) {
+            const compressedEnhanced = await this.documentImagePreprocessorService.compressForTextract(layout.normalizedPage);
             enhancedOcrResult = await this.textractService
-              .extractText(layout.normalizedPage)
+              .extractText(compressedEnhanced)
               .catch((error) => {
                 this.logger.warn(`OCR failed for enhanced page ${index + 1}: ${error.message}`);
                 return null;

@@ -20,7 +20,10 @@ describe('OcrPipelineService', () => {
   };
 
   beforeEach(() => {
-    mockPreprocessor = { rasterizePdf: jest.fn() };
+    mockPreprocessor = { 
+      rasterizePdf: jest.fn(),
+      compressForTextract: jest.fn().mockImplementation(async (buf) => buf),
+    } as any;
     mockLayoutAnalysis = {
       analyzeLayout: jest.fn().mockResolvedValue({ normalizedPage: IMG_BUFFER, regions: [] }),
     };
@@ -66,13 +69,14 @@ describe('OcrPipelineService', () => {
       expect(mockLayoutAnalysis.analyzeLayout).not.toHaveBeenCalled();
     });
 
-    it('falls back to extractText(buffer) when no s3Key is provided', async () => {
+    it('throws when no s3Key is provided instead of calling sync extractText', async () => {
       mockPreprocessor.rasterizePdf.mockResolvedValue([]);
 
-      const result = await service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf');
-
-      expect(result.preprocessingApplied).toBe(false);
-      expect(mockTextract.extractText).toHaveBeenCalledWith(PDF_BUFFER);
+      await expect(
+        service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf')
+      ).rejects.toThrow('PDF rasterization failed and no s3Key provided for async fallback.');
+      
+      expect(mockTextract.extractText).not.toHaveBeenCalled();
       expect(mockTextract.extractTextFromS3).not.toHaveBeenCalled();
     });
   });
@@ -88,13 +92,14 @@ describe('OcrPipelineService', () => {
       expect(mockTextract.extractTextFromS3).toHaveBeenCalledWith(MOCK_S3_KEY);
     });
 
-    it('falls back to extractText when rasterizePdf throws and no s3Key supplied', async () => {
+    it('throws when rasterizePdf throws and no s3Key supplied', async () => {
       mockPreprocessor.rasterizePdf.mockRejectedValue(new Error('pdftoppm: corrupt PDF'));
 
-      const result = await service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf');
-
-      expect(result.preprocessingApplied).toBe(false);
-      expect(mockTextract.extractText).toHaveBeenCalledWith(PDF_BUFFER);
+      await expect(
+        service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf')
+      ).rejects.toThrow('PDF rasterization failed and no s3Key provided for async fallback.');
+      
+      expect(mockTextract.extractText).not.toHaveBeenCalled();
     });
   });
 
