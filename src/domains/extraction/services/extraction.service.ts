@@ -191,7 +191,12 @@ export class ExtractionService extends IExtractionService {
   }
 
   private normalizeFieldName(fieldName: string): string {
-    return fieldName.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+    return fieldName
+      .replace(/['`’]/g, '')
+      .replace(/[^\w\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLocaleLowerCase();
   }
 
   /**
