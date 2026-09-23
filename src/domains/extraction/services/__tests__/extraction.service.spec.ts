@@ -302,6 +302,38 @@ describe('ExtractionService', () => {
       const res2 = await service.extractFields('some text', MOCK_REQ_DOAS, 'invalid-service');
       expect(res2).toEqual([]);
     });
+
+    it('should return missing mapped fields with a null value and 0 confidence when omitted by the LLM', async () => {
+      mockReqMappingRepo.find.mockResolvedValueOnce([
+        {
+          id: '123',
+          sourceFieldName: 'Mandatory Field',
+          targetFieldName: 'Mandatory Field',
+          targetRequirementId: MOCK_TARGET_REQ_1,
+          serviceId: MOCK_SERVICE_ID,
+        },
+      ]);
+      mockReqRepo.findOne.mockResolvedValueOnce({ id: MOCK_REQ_DOAS, type: 'DOCUMENT', isActive: true });
+      mockChecklistRepo.findOne.mockResolvedValueOnce({ isActive: true });
+      mockReqRepo.find.mockResolvedValueOnce([
+        { id: MOCK_TARGET_REQ_1, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: 'Mandatory Field' },
+      ]);
+      
+      // LLM returns empty array (omits the field)
+      mockBedrockService.extractFields.mockResolvedValueOnce([]);
+
+      const result = await service.extractFields('OCR TEXT', MOCK_REQ_DOAS, MOCK_SERVICE_ID);
+
+      expect(result).toEqual([
+        {
+          field: 'Mandatory Field',
+          value: null,
+          confidence: 0,
+          isOptional: false,
+          placeholder: 'Mandatory Field',
+        },
+      ]);
+    });
   });
 
   describe('saveExtractedFields', () => {

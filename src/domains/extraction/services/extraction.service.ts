@@ -133,31 +133,35 @@ export class ExtractionService extends IExtractionService {
       // Extract raw values from LLM / Bedrock
       const extracted = await this.bedrockService.extractFields(ocrText, fields, documentContext);
 
-      const seenFields = new Set<string>();
-      return (extracted || []).flatMap((item) => {
+      const extractedByFieldName = new Map<string, any>();
+      for (const item of extracted || []) {
         const fieldName = String(item.field || (item as any).fieldName || '').trim();
         const normalizedFieldName = this.normalizeFieldName(fieldName);
-        const mapping = mappingByFieldName.get(normalizedFieldName);
-        if (!mapping || seenFields.has(normalizedFieldName)) {
-          if (!mapping) this.logger.warn(`Discarding unmapped extracted field '${fieldName}'`);
-          return [];
+        
+        if (!mappingByFieldName.has(normalizedFieldName)) {
+          this.logger.warn(`Discarding unmapped extracted field '${fieldName}'`);
+        } else if (!extractedByFieldName.has(normalizedFieldName)) {
+          extractedByFieldName.set(normalizedFieldName, item);
         }
-        seenFields.add(normalizedFieldName);
+      }
+
+      return [...selectedMappings.values()].map((mapping) => {
+        const normalizedFieldName = this.normalizeFieldName(mapping.sourceFieldName);
+        const item = extractedByFieldName.get(normalizedFieldName);
+        
         const targetReq = targetReqMap.get(mapping.targetRequirementId);
         const isOptional = Boolean(targetReq?.isOptional);
         const placeholder = targetReq?.placeholder?.trim()
           ? targetReq.placeholder.trim()
           : mapping.sourceFieldName.trim();
 
-        return [
-          {
-            field: mapping.sourceFieldName.trim(),
-            value: item.value,
-            confidence: item.confidence,
-            isOptional,
-            placeholder,
-          },
-        ];
+        return {
+          field: mapping.sourceFieldName.trim(),
+          value: item?.value ?? null,
+          confidence: item?.confidence ?? 0,
+          isOptional,
+          placeholder,
+        };
       });
     } catch (error: any) {
       this.logger.error(`Error extracting fields: ${error.message}`, error.stack);
