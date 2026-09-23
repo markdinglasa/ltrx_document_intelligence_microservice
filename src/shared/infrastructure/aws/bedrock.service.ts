@@ -387,6 +387,8 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     Document text:
     ${ocrText}
     
+    IMPORTANT: Use the EXACT "Field Name" strings provided above in your JSON keys. Do not alter, abbreviate, or omit punctuation from the field names.
+    
     Respond STRICTLY in the following JSON format without any markdown or extra text:
     {
       "fields": [

@@ -232,12 +232,12 @@ describe('ExtractionService', () => {
       expect(result).toEqual([]);
     });
 
-    it('requires checklist membership and filters unknown or duplicate Bedrock fields', async () => {
+    it('requires checklist membership and filters unknown or duplicate Bedrock fields, but maps robustly against punctuation differences', async () => {
       mockReqMappingRepo.find.mockResolvedValueOnce([
         {
           id: 'BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB',
-          sourceFieldName: 'Title No.',
-          targetFieldName: 'Title No.',
+          sourceFieldName: "Buyer's Name",
+          targetFieldName: "Buyer's Name",
           targetRequirementId: MOCK_TARGET_REQ_1,
           priority: 1,
           serviceId: MOCK_SERVICE_ID,
@@ -246,11 +246,12 @@ describe('ExtractionService', () => {
       mockReqRepo.findOne.mockResolvedValueOnce({ id: MOCK_REQ_DOAS, type: 'DOCUMENT', isActive: true });
       mockChecklistRepo.findOne.mockResolvedValueOnce({ isActive: true });
       mockReqRepo.find.mockResolvedValueOnce([
-        { id: MOCK_TARGET_REQ_1, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: 'Title number' },
+        { id: MOCK_TARGET_REQ_1, type: 'INFORMATION', isActive: true, isOptional: false, placeholder: 'Name of the buyer' },
       ]);
+      
+      // Bedrock returns "Buyers Name" (missing apostrophe) - should match "Buyer's Name" robustly
       mockBedrockService.extractFields.mockResolvedValueOnce([
-        { field: 'Title No.', value: 'T-1', confidence: 0.9 },
-        { field: 'title no.', value: 'T-2', confidence: 0.8 },
+        { field: 'Buyers Name', value: 'Juan', confidence: 0.9 },
         { field: 'Invented Field', value: 'hallucinated', confidence: 0.99 },
       ]);
 
@@ -258,11 +259,11 @@ describe('ExtractionService', () => {
 
       expect(result).toEqual([
         {
-          field: 'Title No.',
-          value: 'T-1',
+          field: "Buyer's Name", // original configured mapping name is returned
+          value: 'Juan',
           confidence: 0.9,
           isOptional: false,
-          placeholder: 'Title number',
+          placeholder: 'Name of the buyer',
         },
       ]);
     });
