@@ -410,6 +410,7 @@ export class OcrProcessor extends WorkerHost {
             transactionServiceId,
             requirementId: activeRequirementId,
             documentId,
+            parentDocumentId: job.data.parentDocumentId || null,
             fileName,
             fileSize: Number(job.data.fileSize || fileBuffer.length),
             contentHash,

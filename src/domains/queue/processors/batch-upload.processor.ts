@@ -527,6 +527,7 @@ export class BatchUploadProcessor extends WorkerHost {
             transactionId,
             transactionServiceId,
             requirementId: finalRequirementId,
+            parentDocumentId: documentId || null,
             fileName: formattedFileName,
             fileSize: mergedPdfBuffer.length,
             contentHash,

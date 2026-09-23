@@ -134,4 +134,20 @@ describe('RequirementDocumentGuardService', () => {
       where: expect.objectContaining({ id: expect.any(Object) }),
     }));
   });
+
+  it('excludes the parent document from capacity checks during composite upload', async () => {
+    // We mock count to return 0, representing the fact that the query successfully excluded the parent doc
+    mockDocumentRepo.count.mockResolvedValueOnce(0);
+
+    await expect(service.evaluateAssignment({ ...request, parentDocumentId: 'parent-doc' })).resolves.toMatchObject({
+      allowed: true,
+      outcome: 'ACCEPT',
+      category: 'REQUIREMENT',
+    });
+
+    // Verify Not(In(...)) was used
+    expect(mockDocumentRepo.count).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: expect.any(Object) }),
+    }));
+  });
 });

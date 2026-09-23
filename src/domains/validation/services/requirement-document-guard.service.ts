@@ -1,26 +1,20 @@
 import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { createHash } from 'node:crypto';
-import {
-  DataSource,
-  EntityManager,
-  IsNull,
-  Not,
-} from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not } from 'typeorm';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import { normalizeFileName } from './validation.service.js';
 
 export type RequirementAssignmentSource =
-  | 'DIRECT_UPLOAD'
-  | 'COMPOSITE_UPLOAD'
-  | 'OCR_RECLASSIFICATION';
+  'DIRECT_UPLOAD' | 'COMPOSITE_UPLOAD' | 'OCR_RECLASSIFICATION';
 
 export interface RequirementAssignmentRequest {
   transactionId: string;
   transactionServiceId?: string | null;
   requirementId: string;
   documentId?: string | null;
+  parentDocumentId?: string | null;
   fileName: string;
   fileSize: number;
   contentHash?: string | null;
@@ -39,9 +33,7 @@ export interface RequirementAssignmentDecision {
 
 @Injectable()
 export class RequirementDocumentGuardService {
-  constructor(
-    @InjectDataSource() private readonly dataSource: DataSource,
-  ) {}
+  constructor(@InjectDataSource() private readonly dataSource: DataSource) {}
 
   hashContent(buffer: Buffer): string {
     return createHash('sha256').update(buffer).digest('hex');
@@ -55,10 +47,7 @@ export class RequirementDocumentGuardService {
 
   async withAssignmentGuard<T>(
     request: RequirementAssignmentRequest,
-    operation: (
-      decision: RequirementAssignmentDecision,
-      manager: EntityManager,
-    ) => Promise<T>,
+    operation: (decision: RequirementAssignmentDecision, manager: EntityManager) => Promise<T>,
   ): Promise<{ decision: RequirementAssignmentDecision; result: T }> {
     return this.dataSource.transaction(async (manager) => {
       const decision = await this.evaluateWithManager(manager, request);
@@ -93,10 +82,14 @@ export class RequirementDocumentGuardService {
       ? { transactionServiceId: request.transactionServiceId }
       : { transactionId: request.transactionId };
 
+    const excludedIds: string[] = [];
+    if (request.documentId) excludedIds.push(request?.documentId);
+    if (request.parentDocumentId) excludedIds.push(request?.parentDocumentId);
+
     const duplicateWhere: Record<string, unknown> = {
       ...scope,
       deletedDate: IsNull(),
-      id: request.documentId ? Not(request.documentId) : undefined,
+      ...(excludedIds.length > 0 ? { id: Not(In(excludedIds)) } : {}),
     };
 
     if (request.contentHash) {
@@ -118,7 +111,8 @@ export class RequirementDocumentGuardService {
     const normalizedName = normalizeFileName(request.fileName);
     const legacyMatch = legacyCandidates.find(
       (document) =>
-        document.originalFileName && normalizeFileName(document.originalFileName) === normalizedName,
+        document.originalFileName &&
+        normalizeFileName(document.originalFileName) === normalizedName,
     );
     if (legacyMatch) {
       return this.duplicateDecision(requirement.name, legacyMatch.id);
@@ -129,7 +123,7 @@ export class RequirementDocumentGuardService {
         ...scope,
         requirementId: request.requirementId,
         deletedDate: IsNull(),
-        id: request.documentId ? Not(request.documentId) : undefined,
+        ...(excludedIds.length > 0 ? { id: Not(In(excludedIds)) } : {}),
       },
     });
     const maxFiles = requirement.maxFiles ?? 1;
@@ -160,9 +154,9 @@ export class RequirementDocumentGuardService {
       outcome: 'DUPLICATE',
       category: 'OTHER_FILES',
       requirementId: null,
-        existingDocumentId,
-        requirementName,
-        message: `The document is a duplicate of an existing '${requirementName}' document.`,
+      existingDocumentId,
+      requirementName,
+      message: `The document is a duplicate of an existing '${requirementName}' document.`,
     };
   }
 }
