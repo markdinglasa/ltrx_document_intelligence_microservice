@@ -25,6 +25,7 @@ export const PHILIPPINE_DOCUMENT_ALIASES: DocumentAliasDefinition[] = [
   // labelled generically (for example, "Valid Government Issued-ID") while the
   // document itself only identifies its issuer or card family.
   {
+    // SONARQUBE ISSUE: Simplify this regular expression to reduce its complexity from 23 to the 20 allowed. [+12 locations]sonarqube(typescript:S5843)
     canonicalPattern:
       /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)|(?:id|identification).*\b(?:buyer|seller|applicant)\b/i,
     aliases: [

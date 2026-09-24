@@ -27,6 +27,20 @@ export class OcrPipelineService {
 
     if (isPdf) {
       try {
+        const pageCount = await this.documentImagePreprocessorService.getPdfPageCount(fileBuffer);
+        
+        if (pageCount > 3000) {
+          throw new Error('DOCUMENT_PAGE_LIMIT_EXCEEDED: Document exceeds the maximum limit of 3000 pages for processing.');
+        }
+
+        if (pageCount > 5 && s3Key) {
+          this.logger.log(
+            `Document has ${pageCount} pages. Routing directly to asynchronous Textract API to avoid rate limits.`,
+          );
+          const asyncResult = await this.textractService.extractTextFromS3(s3Key);
+          return { ...asyncResult, preprocessingApplied: false };
+        }
+
         pages = await this.documentImagePreprocessorService.rasterizePdf(fileBuffer);
         // Empty array means pdftoppm is unavailable on this host (binary absent).
         // Treat this the same as a rasterization failure and go straight to Textract.
@@ -39,6 +53,9 @@ export class OcrPipelineService {
           throw new Error('PDF rasterization failed and no s3Key provided for async fallback.');
         }
       } catch (error: unknown) {
+        if ((error as Error).message.includes('DOCUMENT_PAGE_LIMIT_EXCEEDED')) {
+          throw error;
+        }
         this.logger.warn(
           `PDF rasterization failed, falling back to basic OCR: ${(error as Error).message}`,
         );
@@ -55,14 +72,6 @@ export class OcrPipelineService {
       }
     } else {
       pages = [fileBuffer];
-    }
-
-    if (pages.length > 5 && s3Key) {
-      this.logger.log(
-        `Document has ${pages.length} pages. Routing directly to asynchronous Textract API to avoid rate limits.`,
-      );
-      const asyncResult = await this.textractService.extractTextFromS3(s3Key);
-      return { ...asyncResult, preprocessingApplied: false };
     }
 
     const limitPages = pLimit(5);

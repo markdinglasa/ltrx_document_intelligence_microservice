@@ -21,13 +21,19 @@ jest.mock('node:fs/promises', () => ({
 const mockExecFileFn = execFile as jest.MockedFunction<any>;
 
 /** Convenience: make execFile resolve (callback with null error). */
-function mockExecFileResolve() {
-  mockExecFileFn.mockImplementationOnce((_cmd: any, _args: any, cb: any) => cb(null, '', ''));
+function mockExecFileResolve(stdout = '') {
+  mockExecFileFn.mockImplementationOnce((...args: any[]) => {
+    const cb = args.pop();
+    cb(null, stdout, '');
+  });
 }
 
 /** Convenience: make execFile reject (callback with the given error). */
 function mockExecFileReject(err: Error) {
-  mockExecFileFn.mockImplementationOnce((_cmd: any, _args: any, cb: any) => cb(err, '', ''));
+  mockExecFileFn.mockImplementationOnce((...args: any[]) => {
+    const cb = args.pop();
+    cb(err, '', '');
+  });
 }
 
 const mockMkdtemp = mkdtemp as jest.MockedFunction<any>;

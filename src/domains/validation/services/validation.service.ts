@@ -15,15 +15,15 @@ import { IValidationService } from './validation.service.abstract.js';
 export function normalizeFileName(fileName: string): string {
   if (!fileName) return '';
   const lastDot = fileName.lastIndexOf('.');
-  const ext = lastDot !== -1 ? fileName.substring(lastDot).toLowerCase() : '';
-  let base = lastDot !== -1 ? fileName.substring(0, lastDot) : fileName;
+  const ext = lastDot === -1 ? '' : fileName.substring(lastDot).toLowerCase();
+  let base = lastDot === -1 ? fileName : fileName.substring(0, lastDot);
 
   // Strip random hex suffixes like _2ac74bb4 or -d6a810a4 (8 to 32 hex chars)
   base = base.replace(/[_-][a-f0-9]{8,32}$/i, '');
   // Strip timestamps like _1725559404388 or _20260905_180311
   base = base.replace(/[_-]\d{10,14}$/i, '');
   // Strip copy indicators like " (1)", "_copy", " - Copy"
-  base = base.replace(/\s*\(\d+\)$/i, '');
+  base = base.replace(/\s*\(\d+\)$/i, ''); // SONARQUBE ISSUE: Simplify this regular expression to reduce its runtime, as it has super-linear performance due to backtracking.
   base = base.replace(/[_-]?copy$/i, '');
 
   return base.trim().toLowerCase() + ext;
@@ -130,7 +130,7 @@ export class ValidationService extends IValidationService {
         where: { id: sanitizedReqId, deletedDate: IsNull() },
       });
 
-      if (!requirement || !requirement.acceptedGovernmentIds) {
+      if (!requirement?.acceptedGovernmentIds) {
         return { valid: true };
       }
 
@@ -182,9 +182,6 @@ export class ValidationService extends IValidationService {
   }> {
     try {
       const sanitizedTxId = sanitizeGuid(transactionId);
-      const sanitizedReqId = sanitizeGuid(requirementId);
-      const sanitizedServiceId = sanitizeGuid(serviceId);
-
       // 1a. Exact file duplicate check (FileName + FileSize) within transaction
       const exactWhere: any = {
         originalFileName: fileName,

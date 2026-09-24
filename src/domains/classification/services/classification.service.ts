@@ -21,9 +21,9 @@ import { getDefaultPromptForRequirement } from '../constants/philippine-real-est
 import {
   ClassificationContext,
   ClassificationEvidenceCategory,
-  ClassificationReviewReason,
   ClassificationResolutionMethod,
   ClassificationResult,
+  ClassificationReviewReason,
   IClassificationService,
   MultiPageClassificationGroup,
   RequirementCandidate,
@@ -107,7 +107,13 @@ export class ClassificationService extends IClassificationService {
 
       for (const item of checklists || []) {
         const req = item.requirement;
-        if (req && (!req.type || req.type === 'DOCUMENT') && (req.isActive === true || req.isActive === 1 || (Buffer.isBuffer(req.isActive) && req.isActive[0] === 1))) {
+        if (
+          req &&
+          (!req.type || req.type === 'DOCUMENT') &&
+          (req.isActive === true ||
+            req.isActive === 1 ||
+            (Buffer.isBuffer(req.isActive) && req.isActive[0] === 1))
+        ) {
           const reqId = sanitizeGuid(req.id);
           if (reqId && !candidateMap.has(reqId)) {
             const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
@@ -145,7 +151,9 @@ export class ClassificationService extends IClassificationService {
           if (
             requirement &&
             (!requirement.type || requirement.type === 'DOCUMENT') &&
-            (requirement.isActive === true || requirement.isActive === 1 || (Buffer.isBuffer(requirement.isActive) && requirement.isActive[0] === 1))
+            (requirement.isActive === true ||
+              requirement.isActive === 1 ||
+              (Buffer.isBuffer(requirement.isActive) && requirement.isActive[0] === 1))
           ) {
             const prompt =
               requirement.classificationPrompt || getDefaultPromptForRequirement(requirement.name);
@@ -318,6 +326,7 @@ export class ClassificationService extends IClassificationService {
   /**
    * Classifies a single document based on OCR text.
    */
+  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 17 to the 15 allowed. [+10 locations]sonarqube(typescript:S3776)
   async classifyDocument(
     ocrText: string,
     serviceId: string,
@@ -362,9 +371,9 @@ export class ClassificationService extends IClassificationService {
           ...(!quality.isReadable || quality.requiresManualReview
             ? [ClassificationReviewReason.LOW_OCR_QUALITY]
             : []),
-          ...(!evidenceSufficient ? [ClassificationReviewReason.WEAK_ID_EVIDENCE] : []),
+          ...(evidenceSufficient ? [] : [ClassificationReviewReason.WEAK_ID_EVIDENCE]),
           ...(partyReviewReason ? [partyReviewReason] : []),
-          ...(!resolvedRequirementId ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
+          ...(resolvedRequirementId ? [] : [ClassificationReviewReason.UNRESOLVED_REQUIREMENT]),
           ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
         ];
         const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
@@ -419,7 +428,10 @@ export class ClassificationService extends IClassificationService {
       return { score: 0, category: 'NONE' };
     }
 
-    return { score: computeTokenOverlapRatio(textTokens, candidateTokens), category: 'REQUIREMENT_TEXT' };
+    return {
+      score: computeTokenOverlapRatio(textTokens, candidateTokens),
+      category: 'REQUIREMENT_TEXT',
+    };
   }
 
   private getGovernmentIdPartyReviewReason(
@@ -472,8 +484,11 @@ export class ClassificationService extends IClassificationService {
     return this.isGovernmentIdRequirementName(descriptor);
   }
 
+  // SONARQUBE ISSUE: Simplify this regular expression to reduce its complexity from 24 to the 20 allowed. [+13 locations]sonarqube(typescript:S5843)
   private isGovernmentIdRequirementName(value: string): boolean {
-    return /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)|(?:id|identification).*\b(?:buyer|seller|applicant|vendor)\b/i.test(value);
+    return /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)|(?:id|identification).*\b(?:buyer|seller|applicant|vendor)\b/i.test(
+      value,
+    );
   }
 
   private getRequirementParty(requirementName: string): 'BUYER' | 'SELLER' | null {
@@ -520,7 +535,11 @@ export class ClassificationService extends IClassificationService {
         );
         return buyerMatch;
       }
-    } else if (fileIsSeller && !fileIsBuyer && this.getRequirementParty(candidate.name) === 'BUYER') {
+    } else if (
+      fileIsSeller &&
+      !fileIsBuyer &&
+      this.getRequirementParty(candidate.name) === 'BUYER'
+    ) {
       const sellerMatch = candidates.find(
         (c) => this.isGovernmentIdRequirement(c) && this.getRequirementParty(c.name) === 'SELLER',
       );
@@ -659,11 +678,11 @@ export class ClassificationService extends IClassificationService {
                 ...(!documentQuality.isReadable || documentQuality.requiresManualReview
                   ? [ClassificationReviewReason.LOW_OCR_QUALITY]
                   : []),
-                ...(evidence.score < 0.5
-                  ? [ClassificationReviewReason.WEAK_ID_EVIDENCE]
-                  : []),
+                ...(evidence.score < 0.5 ? [ClassificationReviewReason.WEAK_ID_EVIDENCE] : []),
                 ...(partyReviewReason ? [partyReviewReason] : []),
-                ...(!resolvedRequirementId ? [ClassificationReviewReason.UNRESOLVED_REQUIREMENT] : []),
+                ...(resolvedRequirementId
+                  ? []
+                  : [ClassificationReviewReason.UNRESOLVED_REQUIREMENT]),
                 ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
               ];
               const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;

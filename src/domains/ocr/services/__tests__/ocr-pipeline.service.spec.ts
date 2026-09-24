@@ -1,11 +1,13 @@
-import { OcrPipelineService } from '../ocr-pipeline.service.js';
+import { TextractService } from '../../../../shared/infrastructure/aws/textract.service.js';
 import { DocumentImagePreprocessorService } from '../document-image-preprocessor.service.js';
 import { IdLayoutAnalysisService } from '../id-layout-analysis.service.js';
-import { TextractService } from '../../../../shared/infrastructure/aws/textract.service.js';
+import { OcrPipelineService } from '../ocr-pipeline.service.js';
 
 describe('OcrPipelineService', () => {
   let service: OcrPipelineService;
-  let mockPreprocessor: jest.Mocked<Pick<DocumentImagePreprocessorService, 'rasterizePdf'>>;
+  let mockPreprocessor: jest.Mocked<
+    Pick<DocumentImagePreprocessorService, 'rasterizePdf' | 'getPdfPageCount'>
+  >;
   let mockLayoutAnalysis: jest.Mocked<Pick<IdLayoutAnalysisService, 'analyzeLayout'>>;
   let mockTextract: jest.Mocked<Pick<TextractService, 'extractText' | 'extractTextFromS3'>>;
 
@@ -20,9 +22,10 @@ describe('OcrPipelineService', () => {
   };
 
   beforeEach(() => {
-    mockPreprocessor = { 
+    mockPreprocessor = {
       rasterizePdf: jest.fn(),
       compressForTextract: jest.fn().mockImplementation(async (buf) => buf),
+      getPdfPageCount: jest.fn().mockResolvedValue(1),
     } as any;
     mockLayoutAnalysis = {
       analyzeLayout: jest.fn().mockResolvedValue({ normalizedPage: IMG_BUFFER, regions: [] }),
@@ -72,10 +75,10 @@ describe('OcrPipelineService', () => {
     it('throws when no s3Key is provided instead of calling sync extractText', async () => {
       mockPreprocessor.rasterizePdf.mockResolvedValue([]);
 
-      await expect(
-        service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf')
-      ).rejects.toThrow('PDF rasterization failed and no s3Key provided for async fallback.');
-      
+      await expect(service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf')).rejects.toThrow(
+        'PDF rasterization failed and no s3Key provided for async fallback.',
+      );
+
       expect(mockTextract.extractText).not.toHaveBeenCalled();
       expect(mockTextract.extractTextFromS3).not.toHaveBeenCalled();
     });
@@ -95,11 +98,35 @@ describe('OcrPipelineService', () => {
     it('throws when rasterizePdf throws and no s3Key supplied', async () => {
       mockPreprocessor.rasterizePdf.mockRejectedValue(new Error('pdftoppm: corrupt PDF'));
 
-      await expect(
-        service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf')
-      ).rejects.toThrow('PDF rasterization failed and no s3Key provided for async fallback.');
-      
+      await expect(service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf')).rejects.toThrow(
+        'PDF rasterization failed and no s3Key provided for async fallback.',
+      );
+
       expect(mockTextract.extractText).not.toHaveBeenCalled();
+    });
+  });
+
+  // ─── PDF path: large documents ─────────────────────────────────────────────
+  describe('PDF input with large page counts', () => {
+    it('routes directly to asynchronous Textract API if page count > 5 and s3Key is provided', async () => {
+      mockPreprocessor.getPdfPageCount.mockResolvedValue(10);
+
+      const result = await service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf', MOCK_S3_KEY);
+
+      expect(result.preprocessingApplied).toBe(false);
+      expect(mockTextract.extractTextFromS3).toHaveBeenCalledWith(MOCK_S3_KEY);
+      expect(mockPreprocessor.rasterizePdf).not.toHaveBeenCalled();
+    });
+
+    it('throws DOCUMENT_PAGE_LIMIT_EXCEEDED error if page count > 3000', async () => {
+      mockPreprocessor.getPdfPageCount.mockResolvedValue(3001);
+
+      await expect(
+        service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf', MOCK_S3_KEY),
+      ).rejects.toThrow('DOCUMENT_PAGE_LIMIT_EXCEEDED');
+
+      expect(mockTextract.extractTextFromS3).not.toHaveBeenCalled();
+      expect(mockPreprocessor.rasterizePdf).not.toHaveBeenCalled();
     });
   });
 
@@ -141,9 +168,9 @@ describe('OcrPipelineService', () => {
       mockLayoutAnalysis.analyzeLayout.mockResolvedValue({ normalizedPage: page, regions: [] });
       mockTextract.extractText.mockResolvedValue(null as any);
 
-      await expect(
-        service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf'),
-      ).rejects.toThrow('Text extraction failed for all pages');
+      await expect(service.processOcrWithLayoutFallback(PDF_BUFFER, 'doc.pdf')).rejects.toThrow(
+        'Text extraction failed for all pages',
+      );
     });
   });
 });

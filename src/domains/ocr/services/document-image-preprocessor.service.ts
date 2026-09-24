@@ -61,12 +61,12 @@ export class DocumentImagePreprocessorService {
       return fileBuffer;
     }
 
-    this.logger.log(`Image exceeds 5MB (${(fileBuffer.length / 1024 / 1024).toFixed(2)}MB), compressing for Textract...`);
+    this.logger.log(
+      `Image exceeds 5MB (${(fileBuffer.length / 1024 / 1024).toFixed(2)}MB), compressing for Textract...`,
+    );
     try {
       // First attempt: compress as JPEG with reduced quality
-      let compressed = await sharp(fileBuffer)
-        .jpeg({ quality: 80 })
-        .toBuffer();
+      let compressed = await sharp(fileBuffer).jpeg({ quality: 80 }).toBuffer();
 
       if (compressed.length <= MAX_SIZE_BYTES) {
         return compressed;
@@ -114,6 +114,30 @@ export class DocumentImagePreprocessorService {
     return this.pdftoppmAvailable;
   }
 
+  async getPdfPageCount(pdfBuffer: Buffer): Promise<number> {
+    if (!(await this.checkPdftoppmAvailable())) {
+      return -1;
+    }
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'pdf-info-'));
+    try {
+      const pdfPath = join(tempDir, 'input.pdf');
+      await writeFile(pdfPath, pdfBuffer);
+
+      const { stdout } = await execFileAsync('pdfinfo', [pdfPath], { maxBuffer: 10 * 1024 * 1024 });
+      const match = new RegExp(/Pages:\s+(\d+)/).exec(stdout);
+      if (match?.[1]) {
+        return Number.parseInt(match[1], 10);
+      }
+      return -1;
+    } catch (error: any) {
+      this.logger.warn(`Failed to get PDF page count: ${error.message}`);
+      return -1;
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
   async rasterizePdf(pdfBuffer: Buffer): Promise<Buffer[]> {
     // Return early without logging when binary is confirmed absent.
     if (!(await this.checkPdftoppmAvailable())) {
@@ -125,15 +149,17 @@ export class DocumentImagePreprocessorService {
       const pdfPath = join(tempDir, 'input.pdf');
       await writeFile(pdfPath, pdfBuffer);
 
-      await execFileAsync('pdftoppm', ['-jpeg', '-r', '200', pdfPath, join(tempDir, 'page')]);
+      await execFileAsync('pdftoppm', ['-jpeg', '-r', '200', pdfPath, join(tempDir, 'page')], {
+        maxBuffer: 50 * 1024 * 1024,
+      });
 
       const files = await readdir(tempDir);
       const pageFiles = files
         .filter((f) => f.startsWith('page-') && f.endsWith('.jpg'))
         .sort((a, b) => {
           // Sort numerically: page-1.jpg, page-10.jpg
-          const numA = Number.parseInt(a.replace(/[^0-9]/g, ''), 10);
-          const numB = Number.parseInt(b.replace(/[^0-9]/g, ''), 10);
+          const numA = Number.parseInt(a.replace(/\D/g, ''), 10);
+          const numB = Number.parseInt(b.replace(/\D/g, ''), 10);
           return numA - numB;
         });
 
