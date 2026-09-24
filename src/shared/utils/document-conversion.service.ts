@@ -71,7 +71,7 @@ export class DocumentConversionService {
         this.logger.debug(`Using libreoffice-convert for ${ext}`);
         // Ensure libreoffice-convert doesn't crash if libreoffice isn't perfectly configured
         const pdfBuffer = await convertAsync(buffer, '.pdf', undefined);
-        return pdfBuffer as Buffer;
+        return pdfBuffer;
       } catch (error: any) {
         this.logger.error(
           `Failed to convert office document to PDF: ${error.message}`,

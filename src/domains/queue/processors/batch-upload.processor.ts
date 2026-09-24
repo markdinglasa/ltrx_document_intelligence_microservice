@@ -129,6 +129,7 @@ export class BatchUploadProcessor extends WorkerHost {
         jobFiles,
         job.data.documentId,
         job.data.requirementId,
+        job.data.transactionServiceId,
       );
 
       // 3. Stitch and save groups
@@ -290,6 +291,7 @@ export class BatchUploadProcessor extends WorkerHost {
     jobFiles?: any[],
     parentDocumentId?: string | null,
     jobRequirementId?: string | null,
+    transactionServiceId?: string | null,
   ) {
     const buyerFullName = transaction?.user
       ? `${transaction.user.firstName || ''} ${transaction.user.lastName || ''}`.trim()
@@ -315,7 +317,7 @@ export class BatchUploadProcessor extends WorkerHost {
     }
 
     if (resolvedRequirement) {
-      const rawVal = resolvedRequirement.isClassificationEnabled as any;
+      const rawVal = resolvedRequirement.isClassificationEnabled;
       const isClassificationEnabledFromDb =
         rawVal === true ||
         rawVal === 1 ||
@@ -379,10 +381,17 @@ export class BatchUploadProcessor extends WorkerHost {
 
       for (const p of validGroupPages) assignedPages.add(p);
 
+      let groupReqId = g.requiresManualReview ? null : g.requirementId;
+      let groupLabel = g.requirementName;
+      if (g.requiresManualReview && jobRequirementId && transactionServiceId) {
+        groupReqId = jobRequirementId;
+        groupLabel = resolvedRequirement?.name || g.requirementName || 'Manual Upload';
+      }
+
       sanitizedGroups.push({
-        label: g.requirementName,
+        label: groupLabel,
         pages: validGroupPages,
-        requirementId: g.requiresManualReview ? null : g.requirementId,
+        requirementId: groupReqId,
         confidence: g.requiresManualReview ? Math.min(g.confidence, 0.59) : g.confidence,
         confidenceTier: g.requiresManualReview ? 'LOW' : g.confidenceTier,
         resolutionMethod: g.resolutionMethod,
@@ -397,11 +406,14 @@ export class BatchUploadProcessor extends WorkerHost {
       if (!assignedPages.has(p)) orphanPages.push(p);
     }
 
+    const fallbackReqId = (jobRequirementId && transactionServiceId) ? jobRequirementId : null;
+    const fallbackLabel = (jobRequirementId && transactionServiceId) ? (resolvedRequirement?.name || 'Manual Upload') : 'Other Unclassified Pages';
+
     if (orphanPages.length > 0) {
       sanitizedGroups.push({
-        label: 'Other Unclassified Pages',
+        label: fallbackLabel,
         pages: orphanPages,
-        requirementId: null,
+        requirementId: fallbackReqId,
         confidence: 1.0,
         confidenceTier: 'HIGH' as const,
         resolutionMethod: 'FALLBACK_ORPHAN_PAGES',
@@ -411,9 +423,9 @@ export class BatchUploadProcessor extends WorkerHost {
 
     if (sanitizedGroups.length === 0 && totalGlobalPages > 0) {
       sanitizedGroups.push({
-        label: 'Other Unclassified Pages',
+        label: fallbackLabel,
         pages: Array.from({ length: totalGlobalPages }, (_, i) => i),
-        requirementId: null,
+        requirementId: fallbackReqId,
         confidence: 0,
         confidenceTier: 'LOW' as const,
         resolutionMethod: 'FALLBACK_ALL_PAGES',
