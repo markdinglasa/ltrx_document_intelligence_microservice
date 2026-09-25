@@ -70,10 +70,11 @@ describe('OcrHealthService', () => {
       expect(status.services.queue.status).toBe('up');
     });
 
-    it('should return isOnline: false when Textract credentials are missing', async () => {
+    it('should allow Textract and Bedrock to be up with authMode: default_chain when credentials are missing', async () => {
       mockConfigService.get.mockImplementation((key: string) => {
         if (key === 'aws.accessKeyId') return undefined;
         if (key === 'aws.secretAccessKey') return undefined;
+        if (key === 'aws.bedrock.modelId') return 'anthropic.claude-3-sonnet-20240229-v1:0';
         return 'test-val';
       });
       delete process.env.AWS_ACCESS_KEY_ID;
@@ -81,9 +82,12 @@ describe('OcrHealthService', () => {
 
       const status = await service.checkStatus(true);
 
-      expect(status.isOnline).toBe(false);
-      expect(status.status).toBe('offline');
-      expect(status.services.textract.status).toBe('not_configured');
+      expect(status.isOnline).toBe(true);
+      expect(status.status).toBe('online');
+      expect(status.services.textract.status).toBe('up');
+      expect(status.services.textract.authMode).toBe('default_chain');
+      expect(status.services.bedrock.status).toBe('up');
+      expect(status.services.bedrock.authMode).toBe('default_chain');
     });
 
     it('should return isOnline: false when Bedrock modelId is missing', async () => {

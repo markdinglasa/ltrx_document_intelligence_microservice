@@ -92,7 +92,8 @@ export class OcrHealthService {
   }
 
   /**
-   * Check if AWS Textract is configured with credentials and region.
+   * Check if AWS Textract is configured.
+   * Note: Credentials fallback to AWS Default Provider Chain (IRSA/IMDS) if not explicitly set.
    */
   async checkTextract(): Promise<ServiceHealthDetail> {
     try {
@@ -110,18 +111,13 @@ export class OcrHealthService {
         };
       }
 
-      if (!accessKeyId || !secretAccessKey) {
-        return {
-          status: 'not_configured',
-          configured: false,
-          message: 'AWS credentials (accessKeyId / secretAccessKey) are not configured',
-        };
-      }
+      const hasExplicitKeys = !!(accessKeyId && secretAccessKey);
 
       return {
         status: 'up',
         configured: true,
         region,
+        authMode: hasExplicitKeys ? 'explicit' : 'default_chain',
         message: 'AWS Textract client configured',
       };
     } catch (err: any) {
@@ -135,7 +131,8 @@ export class OcrHealthService {
   }
 
   /**
-   * Check if AWS Bedrock is configured with credentials, region, and model ID.
+   * Check if AWS Bedrock is configured with region and model ID.
+   * Note: Credentials fallback to AWS Default Provider Chain (IRSA/IMDS) if not explicitly set.
    */
   async checkBedrock(): Promise<ServiceHealthDetail> {
     try {
@@ -149,14 +146,6 @@ export class OcrHealthService {
         process.env.BEDROCK_MODEL_ID ||
         process.env.AWS_BEDROCK_MODEL_ID;
 
-      if (!accessKeyId || !secretAccessKey) {
-        return {
-          status: 'not_configured',
-          configured: false,
-          message: 'AWS credentials for Bedrock are not configured',
-        };
-      }
-
       if (!modelId) {
         return {
           status: 'not_configured',
@@ -165,6 +154,8 @@ export class OcrHealthService {
         };
       }
 
+      const hasExplicitKeys = !!(accessKeyId && secretAccessKey);
+
       validateBedrockModelId(modelId);
       const modelFamily = getBedrockModelFamily(modelId);
 
@@ -172,6 +163,7 @@ export class OcrHealthService {
         status: 'up',
         configured: true,
         region: region || 'ap-southeast-1',
+        authMode: hasExplicitKeys ? 'explicit' : 'default_chain',
         modelId,
         modelFamily,
         isInferenceProfile: isBedrockInferenceProfile(modelId),
