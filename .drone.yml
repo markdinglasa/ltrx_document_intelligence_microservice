@@ -9,7 +9,7 @@ name: k8s-deploy
 
 trigger:
   branch:
-    - k8s-deployment
+    - dev
   event:
     - push
     - custom
