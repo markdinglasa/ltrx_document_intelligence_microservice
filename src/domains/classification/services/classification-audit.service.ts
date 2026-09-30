@@ -30,13 +30,14 @@ export class ClassificationAuditService {
     private readonly auditRepo: Repository<ClassificationAuditEntity>,
   ) {}
 
-  async logClassification(data: LogClassificationParams): Promise<ClassificationAuditEntity | null> {
+  async logClassification(
+    data: LogClassificationParams,
+  ): Promise<ClassificationAuditEntity | null> {
     try {
       const confidence = typeof data.confidence === 'number' ? data.confidence : null;
       const confidenceTier =
-        data.confidenceTier || (confidence !== null ? getConfidenceTier(confidence) : null);
-      const requiresManualReview =
-        data.requiresManualReview ?? (confidenceTier === 'LOW');
+        data.confidenceTier || (confidence === null ? null : getConfidenceTier(confidence));
+      const requiresManualReview = data.requiresManualReview ?? confidenceTier === 'LOW';
 
       const audit = this.auditRepo.create({
         documentId: data.documentId || null,

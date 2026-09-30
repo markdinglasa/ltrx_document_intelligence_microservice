@@ -30,7 +30,7 @@ import {
 } from './classification.service.abstract.js';
 
 export const CONTINUATION_PATTERNS = [
-  /acknowledg[e]?ment/i, // SONARQUBE ISSUE: Replace this character class by the character itself.sonarqube(typescript:S6397
+  /acknowledge?ment/i,
   /in\s+witness\s+whereof/i,
   /before\s+me,?\s+a\s+notary\s+public/i,
   /page\s+\d+\s+of\s+\d+/i,
@@ -64,7 +64,6 @@ export class ClassificationService extends IClassificationService {
    * 3. Fallback: all active DOCUMENT requirements in the database
    */
 
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 30 to the 15 allowed. [+20 locations]sonarqube(typescript:S3776)
   private async getRequirementContext(serviceId: string): Promise<{
     candidates: RequirementCandidate[];
     requirementNames: string[];
@@ -83,6 +82,7 @@ export class ClassificationService extends IClassificationService {
     const nameToIdMap = new Map<string, string>();
     const ambiguousRequirementNames = new Set<string>();
     const candidateMap = new Map<string, RequirementCandidate>();
+
     const registerName = (name: string, id: string) => {
       const normalized = normalizeRequirementName(name);
       if (!normalized) return;
@@ -98,7 +98,27 @@ export class ClassificationService extends IClassificationService {
       if (!ambiguousRequirementNames.has(normalized)) nameToIdMap.set(normalized, id);
     };
 
-    // 1. Fetch requirements configured in Service Checklist
+    await this.fetchChecklistRequirements(serviceId, candidateMap, registerName);
+    await this.fetchMappedRequirements(serviceId, candidateMap, registerName);
+
+    if (candidateMap.size === 0) {
+      await this.fetchFallbackRequirements(candidateMap, registerName);
+    }
+
+    const candidates = Array.from(candidateMap.values());
+    return {
+      candidates,
+      requirementNames: candidates.map((c) => c.name),
+      nameToIdMap,
+      ambiguousRequirementNames,
+    };
+  }
+
+  private async fetchChecklistRequirements(
+    serviceId: string,
+    candidateMap: Map<string, RequirementCandidate>,
+    registerName: (name: string, id: string) => void,
+  ): Promise<void> {
     try {
       const checklists = await this.serviceChecklistRepo.find({
         where: { serviceId, isActive: true, deletedDate: IsNull() },
@@ -135,8 +155,13 @@ export class ClassificationService extends IClassificationService {
         `Error querying service checklists for service ${serviceId}: ${err.message}`,
       );
     }
+  }
 
-    // 2. Fetch requirements configured in Requirement Mappings
+  private async fetchMappedRequirements(
+    serviceId: string,
+    candidateMap: Map<string, RequirementCandidate>,
+    registerName: (name: string, id: string) => void,
+  ): Promise<void> {
     try {
       const mappings = await this.requirementMappingRepo.find({
         where: { serviceId, deletedDate: IsNull() },
@@ -175,42 +200,36 @@ export class ClassificationService extends IClassificationService {
         `Error querying requirement mappings for service ${serviceId}: ${err.message}`,
       );
     }
+  }
 
-    // 3. Fallback: If no document requirements found for serviceId, load all active DOCUMENT requirements
-    if (candidateMap.size === 0) {
-      try {
-        const allDocRequirements = await this.requirementRepo.find({
-          where: { type: 'DOCUMENT', isActive: true, deletedDate: IsNull() },
-        });
+  private async fetchFallbackRequirements(
+    candidateMap: Map<string, RequirementCandidate>,
+    registerName: (name: string, id: string) => void,
+  ): Promise<void> {
+    try {
+      const allDocRequirements = await this.requirementRepo.find({
+        where: { type: 'DOCUMENT', isActive: true, deletedDate: IsNull() },
+      });
 
-        for (const req of allDocRequirements || []) {
-          const reqId = sanitizeGuid(req.id);
-          if (reqId && !candidateMap.has(reqId)) {
-            const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
+      for (const req of allDocRequirements || []) {
+        const reqId = sanitizeGuid(req.id);
+        if (reqId && !candidateMap.has(reqId)) {
+          const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
 
-            const candidate: RequirementCandidate = {
-              id: reqId,
-              name: req.name,
-              prompt,
-              description: req.description || undefined,
-            };
+          const candidate: RequirementCandidate = {
+            id: reqId,
+            name: req.name,
+            prompt,
+            description: req.description || undefined,
+          };
 
-            candidateMap.set(reqId, candidate);
-            registerName(req.name, reqId);
-          }
+          candidateMap.set(reqId, candidate);
+          registerName(req.name, reqId);
         }
-      } catch (err: any) {
-        this.logger.warn(`Error querying fallback document requirements: ${err.message}`);
       }
+    } catch (err: any) {
+      this.logger.warn(`Error querying fallback document requirements: ${err.message}`);
     }
-
-    const candidates = Array.from(candidateMap.values());
-    return {
-      candidates,
-      requirementNames: candidates.map((c) => c.name),
-      nameToIdMap,
-      ambiguousRequirementNames,
-    };
   }
 
   /**
@@ -218,7 +237,6 @@ export class ClassificationService extends IClassificationService {
    * along with the resolution method used.
    */
 
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 23 to the 15 allowed. [+15 locations]
   resolveRequirement(
     returnedName: string,
     nameToIdMap: Map<string, string>,
@@ -231,7 +249,27 @@ export class ClassificationService extends IClassificationService {
     const clean = returnedName.trim();
     const normalized = normalizeRequirementName(clean);
 
-    // 1. Exact match
+    let result = this.resolveExactMatch(normalized, clean, nameToIdMap, ambiguousRequirementNames);
+    if (result) return result;
+
+    result = this.resolveSlashComponentMatch(normalized, clean, candidates);
+    if (result) return result;
+
+    result = this.resolveAliasMatch(clean, candidates);
+    if (result) return result;
+
+    result = this.resolveTokenOverlapMatch(clean, candidates);
+    if (result) return result;
+
+    return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+  }
+
+  private resolveExactMatch(
+    normalized: string,
+    clean: string,
+    nameToIdMap: Map<string, string>,
+    ambiguousRequirementNames: Set<string>,
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
     if (ambiguousRequirementNames.has(normalized)) {
       this.logger.warn(`Ambiguous classifier requirement name: "${clean}"`);
       return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
@@ -256,8 +294,14 @@ export class ClassificationService extends IClassificationService {
       this.logger.warn(`Ambiguous normalized requirement name: "${clean}"`);
       return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
     }
+    return null;
+  }
 
-    // 2. Slash-separated component match
+  private resolveSlashComponentMatch(
+    normalized: string,
+    clean: string,
+    candidates: RequirementCandidate[],
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
     const slashMatches = candidates.filter((c) =>
       c.name.split('/').some((part) => normalizeRequirementName(part) === normalized),
     );
@@ -271,8 +315,13 @@ export class ClassificationService extends IClassificationService {
       this.logger.warn(`Ambiguous slash-component classifier name: "${clean}"`);
       return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
     }
+    return null;
+  }
 
-    // 3. Explicit document alias/acronym match
+  private resolveAliasMatch(
+    clean: string,
+    candidates: RequirementCandidate[],
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
     const aliasMatches = candidates.filter((c) => matchesDocumentAlias(clean, c.name));
     if (aliasMatches.length === 1) {
       this.logger.debug(`Alias-based requirement resolution for "${clean}"`);
@@ -285,8 +334,13 @@ export class ClassificationService extends IClassificationService {
       this.logger.warn(`Ambiguous alias classifier name: "${clean}"`);
       return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
     }
+    return null;
+  }
 
-    // 6. Word Token Overlap Scoring (handles word reordering e.g., "Notarized Deed of Absolute Sale")
+  private resolveTokenOverlapMatch(
+    clean: string,
+    candidates: RequirementCandidate[],
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
     const returnedTokens = tokenizeText(clean);
     if (returnedTokens.size > 0) {
       let bestCandidate: { candidate: RequirementCandidate; score: number } | null = null;
@@ -308,8 +362,7 @@ export class ClassificationService extends IClassificationService {
         };
       }
     }
-
-    return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    return null;
   }
 
   /**
@@ -326,7 +379,6 @@ export class ClassificationService extends IClassificationService {
   /**
    * Classifies a single document based on OCR text.
    */
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 17 to the 15 allowed. [+10 locations]sonarqube(typescript:S3776)
   async classifyDocument(
     ocrText: string,
     serviceId: string,
@@ -343,54 +395,14 @@ export class ClassificationService extends IClassificationService {
       const result = await this.bedrockService.classifyDocument(ocrText, candidates, context);
 
       if (result?.requirementName) {
-        const resolution = this.resolveRequirement(
-          result.requirementName,
+        return this.buildClassificationResult(
+          result,
+          ocrText,
+          candidates,
           nameToIdMap,
-          candidates,
           ambiguousRequirementNames,
-        );
-        const confidence = result.confidence || 0;
-        const quality = assessOcrQuality(ocrText, context?.ocrConfidence);
-        let candidate = candidates.find((item) => item.id === resolution.id);
-        candidate = this.reconcileCandidateParty(candidate, candidates, context?.fileName);
-        const resolvedRequirementId = candidate?.id || resolution.id;
-        const resolvedRequirementName = candidate?.name || result.requirementName;
-
-        const evidence = this.getClassificationEvidence(
-          ocrText,
-          candidate?.name || result.requirementName,
-        );
-        const evidenceSufficient = evidence.score >= 0.5;
-        const partyReviewReason = this.getGovernmentIdPartyReviewReason(
-          ocrText,
-          candidate,
-          candidates,
           context,
         );
-        const reviewReasons = [
-          ...(!quality.isReadable || quality.requiresManualReview
-            ? [ClassificationReviewReason.LOW_OCR_QUALITY]
-            : []),
-          ...(evidenceSufficient ? [] : [ClassificationReviewReason.WEAK_ID_EVIDENCE]),
-          ...(partyReviewReason ? [partyReviewReason] : []),
-          ...(resolvedRequirementId ? [] : [ClassificationReviewReason.UNRESOLVED_REQUIREMENT]),
-          ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
-        ];
-        const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
-        const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
-
-        return {
-          requirementId: requiresManualReview ? null : resolvedRequirementId,
-          requirementName: resolvedRequirementName,
-          confidence,
-          confidenceTier,
-          resolutionMethod: resolution.method,
-          requiresManualReview,
-          reviewReason: reviewReasons.join(','),
-          qualityScore: quality.qualityScore,
-          evidenceScore: evidence.score,
-          evidenceCategory: evidence.category,
-        };
       }
 
       return null;
@@ -398,6 +410,63 @@ export class ClassificationService extends IClassificationService {
       this.logger.error(`Error classifying document: ${error.message}`, error.stack);
       throw error;
     }
+  }
+
+  private buildClassificationResult(
+    result: { requirementName?: string; confidence?: number },
+    ocrText: string,
+    candidates: RequirementCandidate[],
+    nameToIdMap: Map<string, string>,
+    ambiguousRequirementNames: Set<string>,
+    context?: ClassificationContext,
+  ): ClassificationResult {
+    const resolution = this.resolveRequirement(
+      result.requirementName || '',
+      nameToIdMap,
+      candidates,
+      ambiguousRequirementNames,
+    );
+    const confidence = result.confidence || 0;
+    const quality = assessOcrQuality(ocrText, context?.ocrConfidence);
+    let candidate = candidates.find((item) => item.id === resolution.id);
+    candidate = this.reconcileCandidateParty(candidate, candidates, context?.fileName);
+    const resolvedRequirementId = candidate?.id || resolution.id;
+    const resolvedRequirementName = candidate?.name || result.requirementName || '';
+
+    const evidence = this.getClassificationEvidence(ocrText, resolvedRequirementName);
+    const evidenceSufficient = evidence.score >= 0.5;
+    const partyReviewReason = this.getGovernmentIdPartyReviewReason(
+      ocrText,
+      candidate,
+      candidates,
+      context,
+    );
+
+    const reviewReasons = [
+      ...(!quality.isReadable || quality.requiresManualReview
+        ? [ClassificationReviewReason.LOW_OCR_QUALITY]
+        : []),
+      ...(evidenceSufficient ? [] : [ClassificationReviewReason.WEAK_ID_EVIDENCE]),
+      ...(partyReviewReason ? [partyReviewReason] : []),
+      ...(resolvedRequirementId ? [] : [ClassificationReviewReason.UNRESOLVED_REQUIREMENT]),
+      ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
+    ];
+
+    const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
+    const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
+
+    return {
+      requirementId: requiresManualReview ? null : resolvedRequirementId,
+      requirementName: resolvedRequirementName,
+      confidence,
+      confidenceTier,
+      resolutionMethod: resolution.method,
+      requiresManualReview,
+      reviewReason: reviewReasons.join(','),
+      qualityScore: quality.qualityScore,
+      evidenceScore: evidence.score,
+      evidenceCategory: evidence.category,
+    };
   }
 
   private getClassificationEvidence(
@@ -484,10 +553,10 @@ export class ClassificationService extends IClassificationService {
     return this.isGovernmentIdRequirementName(descriptor);
   }
 
-  // SONARQUBE ISSUE: Simplify this regular expression to reduce its complexity from 24 to the 20 allowed. [+13 locations]sonarqube(typescript:S5843)
   private isGovernmentIdRequirementName(value: string): boolean {
-    return /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)|(?:id|identification).*\b(?:buyer|seller|applicant|vendor)\b/i.test(
-      value,
+    return (
+      /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)/i.test(value) ||
+      /(?:id|identification).*\b(?:buyer|seller|applicant|vendor)\b/i.test(value)
     );
   }
 
