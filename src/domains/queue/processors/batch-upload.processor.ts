@@ -160,6 +160,10 @@ export class BatchUploadProcessor extends WorkerHost {
         documentIds: createdDocuments.map((d) => d.id),
       };
     } catch (error: any) {
+      this.logger.error(
+        `Error processing batch upload for transactionId=${transactionId}: ${error.message}`,
+        error.stack,
+      );
       const isNonRecoverable =
         Boolean(getPermanentTextractFailureReason(error)) ||
         error.message?.includes('unreadable') ||
