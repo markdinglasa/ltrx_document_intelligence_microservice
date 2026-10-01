@@ -70,10 +70,7 @@ export class OcrHealthService {
     const settings = await this._systemSettings.findOne({
       where: { key: 'ocr_enabled' },
     });
-
     const isEnabled = settings?.value === 'true';
-
-    console.log('isEnabled', isEnabled);
 
     const isOnline =
       isEnabled &&

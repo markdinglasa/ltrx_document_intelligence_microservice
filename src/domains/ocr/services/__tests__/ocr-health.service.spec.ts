@@ -1,8 +1,9 @@
 import { getQueueToken } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
-import { getDataSourceToken } from '@nestjs/typeorm';
+import { getDataSourceToken, getRepositoryToken } from '@nestjs/typeorm';
 import { OCR_PROCESSING_QUEUE } from '../../../../shared/common/ocr-enums.js';
+import SystemSettings from '../../../../shared/infrastructure/database/entities/system-setting.entity.js';
 import { OcrHealthService } from '../ocr-health.service.js';
 
 describe('OcrHealthService', () => {
@@ -11,6 +12,7 @@ describe('OcrHealthService', () => {
   let mockDataSource: any;
   let mockQueue: any;
   let mockRedisClient: any;
+  let mockSystemSettings: any;
 
   beforeEach(async () => {
     mockConfigService = {
@@ -38,12 +40,17 @@ describe('OcrHealthService', () => {
       client: Promise.resolve(mockRedisClient),
     };
 
+    mockSystemSettings = {
+      findOne: jest.fn().mockResolvedValue({ key: 'ocr_enabled', value: 'true' }),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OcrHealthService,
         { provide: ConfigService, useValue: mockConfigService },
         { provide: getDataSourceToken(), useValue: mockDataSource },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockQueue },
+        { provide: getRepositoryToken(SystemSettings), useValue: mockSystemSettings },
       ],
     }).compile();
 
