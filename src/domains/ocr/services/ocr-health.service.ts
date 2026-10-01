@@ -2,9 +2,9 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InjectDataSource } from '@nestjs/typeorm';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { Queue } from 'bullmq';
-import { DataSource } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { OCR_MICROSERVICE_VERSION } from '../../../config/app-version.config.js';
 import { OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
 import {
@@ -12,6 +12,7 @@ import {
   isBedrockInferenceProfile,
   validateBedrockModelId,
 } from '../../../shared/infrastructure/aws/bedrock.service.js';
+import SystemSettings from '../../../shared/infrastructure/database/entities/system-setting.entity';
 
 export interface ServiceHealthDetail {
   status: 'up' | 'down' | 'not_configured';
@@ -40,11 +41,13 @@ export class OcrHealthService {
   private readonly CACHE_TTL_MS = 5000; // 5 seconds cache to avoid overloading probes
 
   constructor(
-    private readonly configService: ConfigService,
+    private readonly _configService: ConfigService,
+    @InjectRepository(SystemSettings)
+    private readonly _systemSettings: Repository<SystemSettings>,
     @InjectDataSource()
-    private readonly dataSource: DataSource,
+    private readonly _dataSource: DataSource,
     @InjectQueue(OCR_PROCESSING_QUEUE)
-    private readonly ocrProcessingQueue: Queue,
+    private readonly _ocrProcessingQueue: Queue,
   ) {}
 
   /**
@@ -64,7 +67,16 @@ export class OcrHealthService {
       this.checkQueue(),
     ]);
 
+    const settings = await this._systemSettings.findOne({
+      where: { key: 'ocr_enabled' },
+    });
+
+    const isEnabled = settings?.value === 'true';
+
+    console.log('isEnabled', isEnabled);
+
     const isOnline =
+      isEnabled &&
       textract.status === 'up' &&
       bedrock.status === 'up' &&
       database.status === 'up' &&
@@ -97,11 +109,11 @@ export class OcrHealthService {
    */
   async checkTextract(): Promise<ServiceHealthDetail> {
     try {
-      const region = this.configService.get<string>('aws.region') || process.env.AWS_REGION;
+      const region = this._configService.get<string>('aws.region') || process.env.AWS_REGION;
       const accessKeyId =
-        this.configService.get<string>('aws.accessKeyId') || process.env.AWS_ACCESS_KEY_ID;
+        this._configService.get<string>('aws.accessKeyId') || process.env.AWS_ACCESS_KEY_ID;
       const secretAccessKey =
-        this.configService.get<string>('aws.secretAccessKey') || process.env.AWS_SECRET_ACCESS_KEY;
+        this._configService.get<string>('aws.secretAccessKey') || process.env.AWS_SECRET_ACCESS_KEY;
 
       if (!region) {
         return {
@@ -136,13 +148,13 @@ export class OcrHealthService {
    */
   async checkBedrock(): Promise<ServiceHealthDetail> {
     try {
-      const region = this.configService.get<string>('aws.region') || process.env.AWS_REGION;
+      const region = this._configService.get<string>('aws.region') || process.env.AWS_REGION;
       const accessKeyId =
-        this.configService.get<string>('aws.accessKeyId') || process.env.AWS_ACCESS_KEY_ID;
+        this._configService.get<string>('aws.accessKeyId') || process.env.AWS_ACCESS_KEY_ID;
       const secretAccessKey =
-        this.configService.get<string>('aws.secretAccessKey') || process.env.AWS_SECRET_ACCESS_KEY;
+        this._configService.get<string>('aws.secretAccessKey') || process.env.AWS_SECRET_ACCESS_KEY;
       const modelId =
-        this.configService.get<string>('aws.bedrock.modelId') ||
+        this._configService.get<string>('aws.bedrock.modelId') ||
         process.env.BEDROCK_MODEL_ID ||
         process.env.AWS_BEDROCK_MODEL_ID;
 
@@ -184,7 +196,7 @@ export class OcrHealthService {
    */
   async checkDatabase(): Promise<ServiceHealthDetail> {
     try {
-      if (!this.dataSource.isInitialized) {
+      if (!this._dataSource.isInitialized) {
         return {
           status: 'down',
           message: 'TypeORM DataSource is not initialized',
@@ -192,7 +204,7 @@ export class OcrHealthService {
       }
 
       let timer: NodeJS.Timeout | undefined;
-      const pingPromise = this.dataSource.query('SELECT 1 AS ping');
+      const pingPromise = this._dataSource.query('SELECT 1 AS ping');
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('Database ping timeout after 2000ms')), 2000);
       });
@@ -223,7 +235,7 @@ export class OcrHealthService {
    */
   async checkQueue(): Promise<ServiceHealthDetail> {
     try {
-      const client = await this.ocrProcessingQueue.client;
+      const client = await this._ocrProcessingQueue.client;
       if (!client) {
         return {
           status: 'down',

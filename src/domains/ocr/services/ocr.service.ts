@@ -395,7 +395,10 @@ export class OcrService extends IOcrService {
       where: { documentId: dto.documentId, field: dto.fieldName, deletedDate: IsNull() },
     });
 
-    if (!field) {
+    if (field) {
+      field.value = dto.value;
+      field.isUserModified = true;
+    } else {
       field = this.extractedFieldRepo.create({
         documentId: dto.documentId,
         field: dto.fieldName,
@@ -404,9 +407,6 @@ export class OcrService extends IOcrService {
         extractedDate: new Date(),
         placeholder: dto.fieldName.trim(),
       });
-    } else {
-      field.value = dto.value;
-      field.isUserModified = true;
     }
 
     const savedField = await this.extractedFieldRepo.save(field);

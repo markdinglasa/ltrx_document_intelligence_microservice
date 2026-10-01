@@ -5,6 +5,7 @@ import DocumentEntity from '../../shared/infrastructure/database/entities/docume
 import ExtractedFieldEntity from '../../shared/infrastructure/database/entities/extracted-field.entity.js';
 import OCRRequestHistoryEntity from '../../shared/infrastructure/database/entities/ocr-request-history.entity.js';
 import RequirementEntity from '../../shared/infrastructure/database/entities/requirement.entity.js';
+import SystemSettingEntity from '../../shared/infrastructure/database/entities/system-setting.entity.js';
 import { InternalHttpModule } from '../../shared/infrastructure/http/internal-http.module.js';
 import { ClassificationModule } from '../classification/classification.module.js';
 import { ExtractionModule } from '../extraction/extraction.module.js';
@@ -22,6 +23,7 @@ import { OcrService } from './services/ocr.service.js';
       ExtractedFieldEntity,
       RequirementEntity,
       OCRRequestHistoryEntity,
+      SystemSettingEntity,
     ]),
     QueueModule,
     ValidationModule,
@@ -31,11 +33,7 @@ import { OcrService } from './services/ocr.service.js';
     InternalHttpModule,
   ],
   controllers: [OcrController],
-  providers: [
-    { provide: IOcrService, useClass: OcrService },
-    OcrService,
-    OcrHealthService,
-  ],
+  providers: [{ provide: IOcrService, useClass: OcrService }, OcrService, OcrHealthService],
   exports: [IOcrService, OcrService, OcrHealthService],
 })
 export class OcrModule {}
