@@ -148,6 +148,10 @@ export class ParentOcrCompletionService {
         reviewReasonCodes: Array.from(uniqueReasons),
         affectedFileCount: otherFileChildren.length,
         link: `/transactions/${input.transactionId}`,
+        children: otherFileChildren.map((c) => ({
+          documentId: c.id,
+          fileName: c.originalFileName || 'Unknown page',
+        })),
       });
       this.logger.log(
         `Finalized parent OCR warning: parentId=${input.parentDocumentId}, childCount=${children.length}, affected=${otherFileChildren.length}`,

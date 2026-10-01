@@ -23,6 +23,7 @@ export interface DocumentRoutingWarning {
   link?: string | null;
   reviewReasonCodes?: string[];
   affectedFileCount?: number;
+  children?: { documentId: string; fileName: string }[];
 }
 
 @Injectable()
