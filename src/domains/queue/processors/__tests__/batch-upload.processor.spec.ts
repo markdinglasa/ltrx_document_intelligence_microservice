@@ -211,5 +211,66 @@ describe('BatchUploadProcessor', () => {
       expect(mockDocRepo.save).toHaveBeenCalledTimes(3);
       expect(mockOcrQueue.add).toHaveBeenCalledTimes(2);
     });
+
+    it('should bypass AI classification and group all pages when isClassificationEnabled is false', async () => {
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: 'req-pinned',
+        name: 'Pinned Requirement',
+        isClassificationEnabled: false,
+        fileNameFormat: '{requirement_name}_{date}',
+      });
+
+      const mockJob = {
+        data: {
+          transactionId: 'tx-100',
+          transactionServiceId: 'tx-srv-100',
+          serviceId: 'srv-1',
+          userId: 'user-1',
+          requirementId: 'req-pinned',
+          files: [
+            { s3Key: '1.pdf', fileName: '1.pdf', fileSize: 10000, fileType: 'application/pdf' },
+          ],
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(true);
+      expect(result.splitCount).toBe(1);
+      expect(mockClassificationService.classifyMultiPageDocument).not.toHaveBeenCalled();
+      expect(mockClassificationAuditService.logClassification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          resolutionMethod: 'PINNED',
+          evidenceCategory: 'USER_PINNED',
+        }),
+      );
+    });
+
+    it('should create fallback orphan pages when classification returns empty groups', async () => {
+      mockClassificationService.classifyMultiPageDocument.mockResolvedValueOnce([]);
+
+      const mockJob = {
+        data: {
+          transactionId: 'tx-100',
+          transactionServiceId: 'tx-srv-100',
+          serviceId: 'srv-1',
+          userId: 'user-1',
+          files: [
+            { s3Key: '1.pdf', fileName: '1.pdf', fileSize: 10000, fileType: 'application/pdf' },
+          ],
+        },
+      } as unknown as Job;
+
+      const result = await processor.process(mockJob);
+
+      expect(result.success).toBe(true);
+      expect(result.splitCount).toBe(1);
+      expect(mockClassificationAuditService.logClassification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          resolutionMethod: 'FALLBACK_ORPHAN_PAGES',
+          requiresManualReview: true,
+        }),
+      );
+    });
   });
 });

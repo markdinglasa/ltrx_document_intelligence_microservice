@@ -23,7 +23,7 @@ export function normalizeFileName(fileName: string): string {
   // Strip timestamps like _1725559404388 or _20260905_180311
   base = base.replace(/[_-]\d{10,14}$/i, '');
   // Strip copy indicators like " (1)", "_copy", " - Copy"
-  base = base.replace(/\s*\(\d+\)$/i, ''); // SONARQUBE ISSUE: Simplify this regular expression to reduce its runtime, as it has super-linear performance due to backtracking.
+  base = base.replace(/ \(\d+\)$/, '').replace(/\(\d+\)$/, '');
   base = base.replace(/[_-]?copy$/i, '');
 
   return base.trim().toLowerCase() + ext;

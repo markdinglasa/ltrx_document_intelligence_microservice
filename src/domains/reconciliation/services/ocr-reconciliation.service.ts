@@ -69,13 +69,153 @@ export class OcrReconciliationService {
    * Main reconciliation logic.
    * Can be invoked by Cron or manually via API/testing.
    */
+
+  private async shouldSkipCompositeParent(doc: DocumentEntity): Promise<boolean> {
+    let parentResult: ParentOcrCompletionResult;
+    try {
+      parentResult = await this.parentOcrCompletionService.completeParentIfReady({
+        parentDocumentId: doc.id,
+        userId: doc.userId,
+        transactionId: doc.transactionId,
+      });
+    } catch (error: unknown) {
+      this.logger.error(
+        `Could not inspect composite child state; skipping re-enqueue: parentId=${doc.id}, error=${(error as Error).message}`,
+      );
+      return true;
+    }
+
+    if (['ERROR', 'WARNING', 'COMPLETED'].includes(parentResult.state)) {
+      this.logger.log(
+        `Finalized composite parent from child state: parentId=${doc.id}, state=${parentResult.state}, childCount=${parentResult.childCount}`,
+      );
+      return true;
+    }
+
+    if (parentResult.state === 'PENDING') {
+      this.logger.log(
+        `Skipped composite parent re-enqueue because children are still active: parentId=${doc.id}, childCount=${parentResult.childCount}`,
+      );
+      return true;
+    }
+
+    return false;
+  }
+
+  private getReconciliationAttemptCount(currentNotes = ''): number {
+    const retryMatch = new RegExp(/Reconciliation Attempt (\d+)/).exec(currentNotes);
+    return retryMatch ? Number.parseInt(retryMatch[1], 10) : 0;
+  }
+
+  private async handleMaxAttemptsExceeded(
+    doc: DocumentEntity,
+    attemptCount: number,
+  ): Promise<void> {
+    this.logger.warn(
+      `Document ${doc.id} reached maximum reconciliation attempts (${attemptCount}). Marking as permanently failed.`,
+    );
+    await this.documentRepo.update(doc.id, {
+      ocrProcessed: true,
+      ocrProcessFailedReason: 'Max reconciliation retries exceeded (3 attempts)',
+      notes: 'OCR - Failed (Max retries exceeded)',
+      ocrProcessedDate: new Date(),
+    });
+  }
+
+  private async resolveServiceId(transactionServiceId?: string | null): Promise<string | null> {
+    if (!transactionServiceId) return null;
+    const txService = await this.transactionServiceRepo.findOne({
+      where: { id: transactionServiceId },
+    });
+    return txService?.serviceId || null;
+  }
+
+  private async reEnqueueDocument(
+    doc: DocumentEntity,
+    nextAttempt: number,
+    serviceId: string | null,
+  ): Promise<'BATCH' | 'SINGLE'> {
+    const nextNotes = `OCR - Reconciled (Reconciliation Attempt ${nextAttempt})`;
+
+    if (doc.category === 'COMPOSITE') {
+      await this.ocrBatchQueue.add(
+        `batch-reconcile-${doc.id}-${Date.now()}`,
+        {
+          transactionId: doc.transactionId,
+          transactionServiceId: doc.transactionServiceId || null,
+          serviceId,
+          documentId: doc.id,
+          userId: doc.userId,
+          s3Key: doc.fileURL,
+          fileName: doc.originalFileName || 'composite_document.pdf',
+          fileSize: Number(doc.fileSize || 0),
+          fileType: doc.type || 'application/pdf',
+        },
+        {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 10000 },
+        },
+      );
+
+      await this.documentRepo.update(doc.id, { notes: nextNotes });
+      this.logger.log(
+        `Re-enqueued COMPOSITE document ${doc.id} (Attempt ${nextAttempt}) to batch queue.`,
+      );
+      return 'BATCH';
+    }
+
+    await this.ocrProcessingQueue.add(
+      `ocr-reconcile-${doc.id}-${Date.now()}`,
+      {
+        documentId: doc.id,
+        transactionId: doc.transactionId,
+        transactionServiceId: doc.transactionServiceId || null,
+        serviceId,
+        userId: doc.userId,
+        s3Key: doc.fileURL,
+        fileName: doc.originalFileName || 'document.pdf',
+        fileSize: Number(doc.fileSize || 0),
+        fileType: doc.type || 'application/pdf',
+        requirementId: doc.requirementId || null,
+      },
+      {
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 10000 },
+      },
+    );
+
+    await this.documentRepo.update(doc.id, { notes: nextNotes });
+    this.logger.log(
+      `Re-enqueued REQUIREMENT document ${doc.id} (Attempt ${nextAttempt}) to OCR processing queue.`,
+    );
+    return 'SINGLE';
+  }
+
+  private async reconcileSingleDocument(
+    doc: DocumentEntity,
+  ): Promise<'BATCH' | 'SINGLE' | 'SKIPPED'> {
+    if (doc.category === 'COMPOSITE' && (await this.shouldSkipCompositeParent(doc))) {
+      return 'SKIPPED';
+    }
+
+    const attemptCount = this.getReconciliationAttemptCount(doc?.notes || '');
+    if (attemptCount >= 3) {
+      await this.handleMaxAttemptsExceeded(doc, attemptCount);
+      return 'SKIPPED';
+    }
+
+    const nextAttempt = attemptCount + 1;
+    const serviceId = await this.resolveServiceId(doc.transactionServiceId);
+
+    return await this.reEnqueueDocument(doc, nextAttempt, serviceId);
+  }
+
   async reconcilePendingDocuments(
     stuckThresholdMinutes = 15,
     batchSize = 50,
   ): Promise<ReconciliationResult> {
     const thresholdDate = new Date(Date.now() - stuckThresholdMinutes * 60 * 1000);
 
-    // Find up to `batchSize` stuck OCR documents (only where isOCR === true) older than `thresholdDate`
     const stuckDocuments = await this.documentRepo.find({
       where: {
         isOCR: true,
@@ -101,126 +241,10 @@ export class OcrReconciliationService {
     let skipped = 0;
 
     for (const doc of stuckDocuments) {
-      if (doc.category === 'COMPOSITE') {
-        let parentResult: ParentOcrCompletionResult;
-        try {
-          parentResult = await this.parentOcrCompletionService.completeParentIfReady({
-            parentDocumentId: doc.id,
-            userId: doc.userId,
-            transactionId: doc.transactionId,
-          });
-        } catch (error: unknown) {
-          skipped++;
-          this.logger.error(
-            `Could not inspect composite child state; skipping re-enqueue: parentId=${doc.id}, error=${(error as Error).message}`,
-          );
-          continue;
-        }
-
-        if (['ERROR', 'WARNING', 'COMPLETED'].includes(parentResult.state)) {
-          skipped++;
-          this.logger.log(
-            `Finalized composite parent from child state: parentId=${doc.id}, state=${parentResult.state}, childCount=${parentResult.childCount}`,
-          );
-          continue;
-        }
-
-        if (parentResult.state === 'PENDING') {
-          skipped++;
-          this.logger.log(
-            `Skipped composite parent re-enqueue because children are still active: parentId=${doc.id}, childCount=${parentResult.childCount}`,
-          );
-          continue;
-        }
-      }
-
-      // Check retry guard to prevent infinite loops (max 3 retries)
-      const currentNotes = doc.notes || '';
-      const retryMatch = new RegExp(/Reconciliation Attempt (\d+)/).exec(currentNotes);
-      const attemptCount = retryMatch ? Number.parseInt(retryMatch[1], 10) : 0;
-
-      if (attemptCount >= 3) {
-        this.logger.warn(
-          `Document ${doc.id} reached maximum reconciliation attempts (${attemptCount}). Marking as permanently failed.`,
-        );
-        await this.documentRepo.update(doc.id, {
-          ocrProcessed: true,
-          ocrProcessFailedReason: 'Max reconciliation retries exceeded (3 attempts)',
-          notes: 'OCR - Failed (Max retries exceeded)',
-          ocrProcessedDate: new Date(),
-        });
-        skipped++;
-        continue;
-      }
-
-      const nextAttempt = attemptCount + 1;
-      const nextNotes = `OCR - Reconciled (Reconciliation Attempt ${nextAttempt})`;
-
-      // Resolve serviceId from transactionServiceId if not present
-      let serviceId: string | null = null;
-      if (doc.transactionServiceId) {
-        const txService = await this.transactionServiceRepo.findOne({
-          where: { id: doc.transactionServiceId },
-        });
-        if (txService) {
-          serviceId = txService.serviceId;
-        }
-      }
-
-      if (doc.category === 'COMPOSITE') {
-        // Enqueue to batch queue for segregation
-        await this.ocrBatchQueue.add(
-          `batch-reconcile-${doc.id}-${Date.now()}`,
-          {
-            transactionId: doc.transactionId,
-            transactionServiceId: doc.transactionServiceId || null,
-            serviceId,
-            documentId: doc.id,
-            userId: doc.userId,
-            s3Key: doc.fileURL,
-            fileName: doc.originalFileName || 'composite_document.pdf',
-            fileSize: Number(doc.fileSize || 0),
-            fileType: doc.type || 'application/pdf',
-          },
-          {
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 10000 },
-          },
-        );
-
-        await this.documentRepo.update(doc.id, { notes: nextNotes });
-        enqueuedBatch++;
-        this.logger.log(
-          `Re-enqueued COMPOSITE document ${doc.id} (Attempt ${nextAttempt}) to batch queue.`,
-        );
-      } else {
-        // Enqueue to single processing queue
-        await this.ocrProcessingQueue.add(
-          `ocr-reconcile-${doc.id}-${Date.now()}`,
-          {
-            documentId: doc.id,
-            transactionId: doc.transactionId,
-            transactionServiceId: doc.transactionServiceId || null,
-            serviceId,
-            userId: doc.userId,
-            s3Key: doc.fileURL,
-            fileName: doc.originalFileName || 'document.pdf',
-            fileSize: Number(doc.fileSize || 0),
-            fileType: doc.type || 'application/pdf',
-            requirementId: doc.requirementId || null,
-          },
-          {
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 10000 },
-          },
-        );
-
-        await this.documentRepo.update(doc.id, { notes: nextNotes });
-        enqueuedSingle++;
-        this.logger.log(
-          `Re-enqueued REQUIREMENT document ${doc.id} (Attempt ${nextAttempt}) to OCR processing queue.`,
-        );
-      }
+      const outcome = await this.reconcileSingleDocument(doc);
+      if (outcome === 'BATCH') enqueuedBatch++;
+      else if (outcome === 'SINGLE') enqueuedSingle++;
+      else skipped++;
     }
 
     return {

@@ -53,7 +53,7 @@ describe('ParentOcrCompletionService', () => {
     expect(notificationQueue.add).not.toHaveBeenCalled();
   });
 
-  it('marks the parent as an error when a terminal child OCR failure exists', async () => {
+  it('marks the parent as a warning when a terminal child OCR failure exists', async () => {
     documentRepo.find.mockResolvedValueOnce([
       {
         id: 'child-1',
@@ -73,19 +73,12 @@ describe('ParentOcrCompletionService', () => {
       'parent-1',
       expect.objectContaining({
         ocrProcessed: true,
-        ocrProcessFailedReason: OCRFailureReason.UNREADABLE_SCAN,
-        notes: 'OCR - Needs Replacement',
+        ocrProcessFailedReason: null,
+        notes: 'OCR - Completed with Warnings',
       }),
     );
-    expect(notificationQueue.add).toHaveBeenCalledWith(
-      'ocr_status_update',
-      expect.objectContaining({
-        payload: expect.objectContaining({
-          documentId: 'parent-1',
-          status: 'OCR Not Readable',
-          reasonCode: 'UNREADABLE_SCAN',
-        }),
-      }),
+    expect(routingNotifications.publish).toHaveBeenCalledWith(
+      expect.objectContaining({ documentId: 'parent-1', reason: 'UNCLASSIFIED' }),
     );
   });
 

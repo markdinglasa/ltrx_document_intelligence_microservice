@@ -11,6 +11,7 @@ import {
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+import { randomInt } from 'node:crypto';
 import { normalizeS3Key } from './s3.service.js';
 import { getPermanentTextractFailureReason } from './textract-error.util.js';
 import { ExtractedBlock, ExtractionResult, ITextractService } from './textract.service.abstract.js';
@@ -66,8 +67,7 @@ export class TextractService extends ITextractService {
         if (attempt > maxRetries || !isThrottling) {
           throw error;
         }
-        // SONARQUBE ISSUE: Make sure that using this pseudorandom number generator is safe here.sonarqube(typescript:S2245)
-        const delay = baseDelayMs * Math.pow(2, attempt - 1) + Math.random() * 100; // Add jitter
+        const delay = baseDelayMs * Math.pow(2, attempt - 1) + randomInt(0, 100); // Add jitter
         this.logger.warn(
           `Provisioned rate exceeded. Retrying attempt ${attempt}/${maxRetries} in ${Math.round(delay)}ms`,
         );

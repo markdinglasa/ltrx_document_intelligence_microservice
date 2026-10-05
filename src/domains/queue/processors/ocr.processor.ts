@@ -44,6 +44,33 @@ import { ValidationService } from '../../validation/services/validation.service.
 import { OcrJobData } from '../ocr-queue.constants.js';
 import { DocumentRoutingNotificationService } from '../services/document-routing-notification.service.js';
 import { ParentOcrCompletionService } from '../services/parent-ocr-completion.service.js';
+import { OcrProcessResponse, UnreadableDocumentParams } from '../types/ocr.processor.types.js';
+
+interface OcrProcessingContext {
+  resolvedServiceId: string | null;
+  transaction: TransactionEntity | null;
+  transactionNumber: string;
+  activeRequirementId: string | null;
+  requirementName: string;
+  isClassificationEnabled: boolean;
+}
+
+interface ClassificationAuditInfo {
+  confidence?: number;
+  confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
+  resolutionMethod?: string;
+  evidenceCategory?: string;
+  requiresManualReview?: boolean;
+}
+
+interface ClassificationResultState {
+  activeRequirementId: string | null;
+  requirementName: string;
+  classificationAuditInfo: ClassificationAuditInfo | null;
+  classificationResolutionMethod?: string;
+  classificationReviewReason?: string;
+  classificationReviewRequirementName?: string;
+}
 
 @Processor(OCR_PROCESSING_QUEUE)
 export class OcrProcessor extends WorkerHost {
@@ -76,18 +103,21 @@ export class OcrProcessor extends WorkerHost {
     super();
   }
 
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 19 to the 15 allowed. [+15 locations]
-  async process(job: Job<OcrJobData>): Promise<any> {
+  private isClassificationFlagActive(rawVal: any): boolean {
+    if (rawVal === true || rawVal === 1 || rawVal === '1') return true;
+    if (Buffer.isBuffer(rawVal) && rawVal[0] === 1) return true;
+    return false;
+  }
+
+  private async resolveServiceAndRequirementContext(
+    jobData: OcrJobData,
+  ): Promise<OcrProcessingContext> {
     const {
-      documentId,
       transactionId,
       transactionServiceId,
       serviceId: initialServiceId,
-      userId,
-      s3Key,
-      fileName,
       requirementId: initialRequirementId,
-    } = job.data;
+    } = jobData;
 
     let resolvedServiceId = initialServiceId || null;
     if (!resolvedServiceId && transactionServiceId) {
@@ -116,9 +146,7 @@ export class OcrProcessor extends WorkerHost {
     const transactionNumber =
       transaction?.transactionNumber || transactionId || 'Unknown transaction';
 
-    this.logger.log(`Starting OCR processing for documentId=${documentId}, file=${fileName}`);
-
-    let activeRequirementId = sanitizeGuid(initialRequirementId);
+    const activeRequirementId = sanitizeGuid(initialRequirementId);
     let requirementName = 'Unknown Requirement';
     let isClassificationEnabled = true;
 
@@ -128,528 +156,576 @@ export class OcrProcessor extends WorkerHost {
       });
       if (req) {
         requirementName = req.name;
-        const rawVal = req.isClassificationEnabled as any;
-        isClassificationEnabled =
-          rawVal === true ||
-          rawVal === 1 ||
-          rawVal === '1' ||
-          (Buffer.isBuffer(rawVal) && rawVal[0] === 1);
+        isClassificationEnabled = this.isClassificationFlagActive(req.isClassificationEnabled);
       }
     }
 
-    try {
-      // 1. Download file from S3
-      const fileBuffer = await this.s3Service.downloadFile(s3Key);
+    return {
+      resolvedServiceId,
+      transaction,
+      transactionNumber,
+      activeRequirementId,
+      requirementName,
+      isClassificationEnabled,
+    };
+  }
 
-      // 2. Pre-check for unreadable conditions (Blank, password-protected, unsupported format, etc.)
-      const unreadableCheck = this.validationService.detectUnreadableConditions(
+  private async downloadAndValidateFile(
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+  ): Promise<{ isReadable: boolean; fileBuffer?: Buffer; failureReason?: string }> {
+    const { documentId, userId, transactionId, s3Key, fileName, fileType, parentDocumentId } =
+      job.data;
+    const fileBuffer = await this.s3Service.downloadFile(s3Key);
+
+    const unreadableCheck = this.validationService.detectUnreadableConditions(
+      fileBuffer,
+      fileName,
+      fileType,
+    );
+    if (!unreadableCheck.isReadable) {
+      const failureReason = unreadableCheck.failureReason || OCRFailureReason.UNSUPPORTED_CONTENT;
+      this.logger.warn(`Document ${documentId} is unreadable: ${failureReason}`);
+
+      await this.handleUnreadableDocument({
+        documentId,
+        userId,
+        transactionId,
+        requirementName: context.requirementName,
+        fileName,
+        failureReason,
+        serviceId: context.resolvedServiceId,
+        requirementId: context.activeRequirementId,
+        parentDocumentId,
+      });
+      return { isReadable: false, failureReason };
+    }
+
+    return { isReadable: true, fileBuffer };
+  }
+
+  private async executeOcrPipeline(
+    fileBuffer: Buffer,
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+  ): Promise<{
+    success: boolean;
+    ocrResult?: any;
+    preprocessingApplied?: boolean;
+    failureReason?: string;
+  }> {
+    const { documentId, userId, transactionId, s3Key, fileName, parentDocumentId } = job.data;
+    let ocrResult: any;
+    let preprocessingApplied = false;
+
+    try {
+      const layoutOcrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(
         fileBuffer,
         fileName,
-        job.data.fileType,
+        s3Key,
       );
-      if (!unreadableCheck.isReadable) {
-        const failureReason = unreadableCheck.failureReason || OCRFailureReason.UNSUPPORTED_CONTENT;
-        this.logger.warn(`Document ${documentId} is unreadable: ${failureReason}`);
-
-        await this.handleUnreadableDocument(
+      ocrResult = layoutOcrResult;
+      preprocessingApplied = layoutOcrResult.preprocessingApplied;
+    } catch (ocrError: any) {
+      const permanentFailureReason = getPermanentTextractFailureReason(ocrError);
+      if (permanentFailureReason) {
+        this.logger.warn(
+          `Textract reported permanent document failure for document ${documentId}, s3Key=${s3Key}, failureReason=${permanentFailureReason}: ${ocrError.message}`,
+        );
+        await this.handleUnreadableDocument({
           documentId,
           userId,
           transactionId,
-          requirementName,
+          requirementName: context.requirementName,
           fileName,
-          failureReason,
-          resolvedServiceId,
-          activeRequirementId,
-        );
-        return {
-          success: false,
-          status: OCRStatus.NOT_READABLE,
-          failureReason,
+          failureReason: permanentFailureReason,
+          serviceId: context.resolvedServiceId,
+          requirementId: context.activeRequirementId,
+          parentDocumentId,
+        });
+        return { success: false, failureReason: permanentFailureReason };
+      }
+      throw ocrError;
+    }
+
+    if (!ocrResult?.text || ocrResult.text.trim().length === 0) {
+      const failureReason = OCRFailureReason.TEXT_EXTRACTION_FAILED;
+      await this.handleUnreadableDocument({
+        documentId,
+        userId,
+        transactionId,
+        requirementName: context.requirementName,
+        fileName,
+        failureReason,
+        serviceId: context.resolvedServiceId,
+        requirementId: context.activeRequirementId,
+        parentDocumentId,
+      });
+      return { success: false, failureReason };
+    }
+
+    if (Number(ocrResult.confidence || 0) < OCR_LOW_CONFIDENCE_THRESHOLD) {
+      const failureReason = OCRFailureReason.UNREADABLE_SCAN;
+      await this.handleUnreadableDocument({
+        documentId,
+        userId,
+        transactionId,
+        requirementName: context.requirementName,
+        fileName,
+        failureReason,
+        serviceId: context.resolvedServiceId,
+        requirementId: context.activeRequirementId,
+        parentDocumentId,
+      });
+      return { success: false, failureReason };
+    }
+
+    return { success: true, ocrResult, preprocessingApplied };
+  }
+
+  private async performDocumentClassification(
+    ocrResult: any,
+    preprocessingApplied: boolean,
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+  ): Promise<ClassificationResultState> {
+    const { documentId, transactionId, fileName } = job.data;
+    let activeRequirementId = context.activeRequirementId;
+    let requirementName = context.requirementName;
+
+    let classificationAuditInfo: ClassificationAuditInfo | null = null;
+    let classificationResolutionMethod: string | undefined;
+    let classificationReviewReason: string | undefined;
+    let classificationReviewRequirementName: string | undefined;
+
+    if (activeRequirementId && !context.isClassificationEnabled) {
+      await this.documentRepo.update(documentId, {
+        classificationReviewStatus: 'PINNED',
+        classificationReviewReason: 'Classification disabled for this requirement.',
+      });
+
+      await this.classificationAuditService.logClassification({
+        documentId,
+        transactionId,
+        serviceId: context.resolvedServiceId,
+        requirementId: activeRequirementId,
+        requirementName,
+        confidence: null,
+        confidenceTier: null,
+        resolutionMethod: 'PINNED',
+        evidenceCategory: 'USER_PINNED',
+        preprocessingApplied,
+        wasRerouted: false,
+        requiresManualReview: false,
+      });
+    }
+
+    if (
+      (!activeRequirementId || context.isClassificationEnabled) &&
+      context.resolvedServiceId &&
+      isValidGuid(context.resolvedServiceId)
+    ) {
+      const applicantName = [
+        context.transaction?.user?.firstName,
+        context.transaction?.user?.lastName,
+      ]
+        .filter((name): name is string => Boolean(name?.trim()))
+        .join(' ');
+      const classification = await this.classificationService.classifyDocument(
+        ocrResult.text,
+        context.resolvedServiceId,
+        {
+          ocrConfidence: Number(ocrResult.confidence || 0),
+          fileName,
+          ...(applicantName ? { applicantName } : {}),
+        },
+      );
+      classificationResolutionMethod = classification?.resolutionMethod;
+      classificationReviewReason = classification?.reviewReason;
+      classificationReviewRequirementName = classification?.requirementName;
+      if (classification) {
+        classificationAuditInfo = {
+          confidence: classification.confidence,
+          confidenceTier: classification.confidenceTier,
+          resolutionMethod: classification.resolutionMethod,
+          evidenceCategory: classification.evidenceCategory,
+          requiresManualReview: classification.requiresManualReview,
         };
       }
+      if (classification?.requirementId && isValidGuid(classification.requirementId)) {
+        activeRequirementId = sanitizeGuid(classification.requirementId);
+        requirementName = classification.requirementName;
 
-      // 3. Perform OCR via Textract and Layout Analysis
-      let ocrResult;
-      let preprocessingApplied = false;
-      try {
-        const layoutOcrResult = await this.ocrPipelineService.processOcrWithLayoutFallback(
-          fileBuffer,
-          fileName,
-          s3Key,
-        );
-        ocrResult = layoutOcrResult;
-        preprocessingApplied = layoutOcrResult.preprocessingApplied;
-      } catch (ocrError: any) {
-        const permanentFailureReason = getPermanentTextractFailureReason(ocrError);
-        if (permanentFailureReason) {
-          const failureReason = permanentFailureReason;
-          this.logger.warn(
-            `Textract reported permanent document failure for document ${documentId}, s3Key=${s3Key}, failureReason=${failureReason}: ${ocrError.message}`,
-          );
-          await this.handleUnreadableDocument(
-            documentId,
-            userId,
-            transactionId,
-            requirementName,
-            fileName,
-            failureReason,
-            resolvedServiceId,
-            activeRequirementId,
-          );
-          return {
-            success: false,
-            status: OCRStatus.NOT_READABLE,
-            failureReason,
-          };
-        }
-        throw ocrError;
-      }
-
-      if (!ocrResult?.text || ocrResult.text.trim().length === 0) {
-        const failureReason = OCRFailureReason.TEXT_EXTRACTION_FAILED;
-        await this.handleUnreadableDocument(
-          documentId,
-          userId,
-          transactionId,
-          requirementName,
-          fileName,
-          failureReason,
-          resolvedServiceId,
-          activeRequirementId,
-        );
-        return {
-          success: false,
-          status: OCRStatus.NOT_READABLE,
-          failureReason,
-        };
-      }
-
-      if (Number(ocrResult.confidence || 0) < OCR_LOW_CONFIDENCE_THRESHOLD) {
-        const failureReason = OCRFailureReason.UNREADABLE_SCAN;
-        await this.handleUnreadableDocument(
-          documentId,
-          userId,
-          transactionId,
-          requirementName,
-          fileName,
-          failureReason,
-          resolvedServiceId,
-          activeRequirementId,
-        );
-        return {
-          success: false,
-          status: OCRStatus.NOT_READABLE,
-          failureReason,
-        };
-      }
-
-      // 4. Document Classification (if not already classified)
-      let classificationAuditInfo: {
-        confidence?: number;
-        confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
-        resolutionMethod?: string;
-        evidenceCategory?: string;
-        requiresManualReview?: boolean;
-      } | null = null;
-      let classificationResolutionMethod: string | undefined;
-      let classificationReviewReason: string | undefined;
-      let classificationReviewRequirementName: string | undefined;
-
-      if (activeRequirementId && !isClassificationEnabled) {
-        // Bypass classification completely and pin it
         await this.documentRepo.update(documentId, {
-          classificationReviewStatus: 'PINNED',
-          classificationReviewReason: 'Classification disabled for this requirement.',
+          requirementId: activeRequirementId,
+          category: 'REQUIREMENT',
+          classificationConfidence: classification.confidence,
+          classificationTier: classification.confidenceTier,
+          classificationReviewStatus: 'AUTO_ACCEPTED',
+          classificationReviewReason: null,
         });
 
         await this.classificationAuditService.logClassification({
           documentId,
           transactionId,
-          serviceId: resolvedServiceId,
+          serviceId: context.resolvedServiceId,
           requirementId: activeRequirementId,
           requirementName,
-          confidence: null,
-          confidenceTier: null,
-          resolutionMethod: 'PINNED',
-          evidenceCategory: 'USER_PINNED',
+          confidence: classification.confidence,
+          confidenceTier: classification.confidenceTier,
+          resolutionMethod: classification.resolutionMethod,
+          evidenceCategory: classification.evidenceCategory,
           preprocessingApplied,
+          aiRawResponse: JSON.stringify(classification),
           wasRerouted: false,
-          requiresManualReview: false,
+          requiresManualReview: classification.requiresManualReview,
         });
+      } else {
+        activeRequirementId = null;
+        requirementName = 'Unknown Requirement';
       }
+    }
 
-      if (
-        (!activeRequirementId || isClassificationEnabled) &&
-        resolvedServiceId &&
-        isValidGuid(resolvedServiceId)
-      ) {
-        const applicantName = [transaction?.user?.firstName, transaction?.user?.lastName]
-          .filter((name): name is string => Boolean(name?.trim()))
-          .join(' ');
-        const classification = await this.classificationService.classifyDocument(
-          ocrResult.text,
-          resolvedServiceId,
-          {
-            ocrConfidence: Number(ocrResult.confidence || 0),
-            fileName,
-            ...(applicantName ? { applicantName } : {}),
-          },
-        );
-        classificationResolutionMethod = classification?.resolutionMethod;
-        classificationReviewReason = classification?.reviewReason;
-        classificationReviewRequirementName = classification?.requirementName;
-        if (classification) {
-          classificationAuditInfo = {
-            confidence: classification.confidence,
-            confidenceTier: classification.confidenceTier,
-            resolutionMethod: classification.resolutionMethod,
-            evidenceCategory: classification.evidenceCategory,
-            requiresManualReview: classification.requiresManualReview,
-          };
-        }
-        if (classification?.requirementId && isValidGuid(classification.requirementId)) {
-          activeRequirementId = sanitizeGuid(classification.requirementId);
-          requirementName = classification.requirementName;
+    return {
+      activeRequirementId,
+      requirementName,
+      classificationAuditInfo,
+      classificationResolutionMethod,
+      classificationReviewReason,
+      classificationReviewRequirementName,
+    };
+  }
 
-          // Update BOTH requirementId AND category to 'REQUIREMENT', plus confidence telemetry
-          await this.documentRepo.update(documentId, {
-            requirementId: activeRequirementId,
-            category: 'REQUIREMENT',
-            classificationConfidence: classification.confidence,
-            classificationTier: classification.confidenceTier,
-            classificationReviewStatus: 'AUTO_ACCEPTED',
-            classificationReviewReason: null,
-          });
+  private async handleUnclassifiedDocument(
+    ocrResult: any,
+    preprocessingApplied: boolean,
+    classificationState: ClassificationResultState,
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+  ): Promise<OcrProcessResponse> {
+    const { documentId, transactionId, userId, fileName, parentDocumentId } = job.data;
+    const unclassifiedMessage =
+      'We could not identify a matching requirement for this document. It was moved to Other Files for manual review.';
 
-          await this.classificationAuditService.logClassification({
-            documentId,
-            transactionId,
-            serviceId: resolvedServiceId,
-            requirementId: activeRequirementId,
-            requirementName,
-            confidence: classification.confidence,
-            confidenceTier: classification.confidenceTier,
-            resolutionMethod: classification.resolutionMethod,
-            evidenceCategory: classification.evidenceCategory,
-            preprocessingApplied,
-            aiRawResponse: JSON.stringify(classification),
-            wasRerouted: false,
-            requiresManualReview: classification.requiresManualReview,
-          });
+    await this.documentRepo.update(documentId, {
+      category: 'OTHER_FILES',
+      requirementId: null,
+      ocrProcessed: true,
+      ocrText: ocrResult.text.substring(0, 255),
+      ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
+      ocrProcessFailedReason: null,
+      classificationReviewStatus: classificationState.classificationAuditInfo?.requiresManualReview
+        ? 'MANUAL_REVIEW'
+        : null,
+      classificationReviewReason: classificationState.classificationReviewReason || null,
+      notes: `UNCLASSIFIED_DOCUMENT: ${unclassifiedMessage}`,
+      ocrProcessedDate: new Date(),
+    });
+
+    if (classificationState.classificationAuditInfo) {
+      await this.classificationAuditService.logClassification({
+        documentId,
+        transactionId,
+        serviceId: context.resolvedServiceId,
+        requirementId: null,
+        requirementName: classificationState.classificationReviewRequirementName || null,
+        confidence: classificationState.classificationAuditInfo.confidence,
+        confidenceTier: classificationState.classificationAuditInfo.confidenceTier,
+        resolutionMethod: classificationState.classificationAuditInfo.resolutionMethod,
+        evidenceCategory: classificationState.classificationAuditInfo.evidenceCategory,
+        preprocessingApplied,
+        wasRerouted: true,
+        rerouteReason:
+          classificationState.classificationReviewReason || 'No active requirement was resolved.',
+        requiresManualReview: true,
+      });
+    }
+
+    if (!parentDocumentId) {
+      await this.documentRoutingNotificationService.publish({
+        userId,
+        transactionId,
+        documentId,
+        fileName,
+        reason: 'UNCLASSIFIED',
+        requirementId: null,
+        requirementName: null,
+        message: unclassifiedMessage,
+        details: classificationState.classificationResolutionMethod || 'UNRESOLVED',
+        link: `/transactions/${transactionId}`,
+      });
+    }
+
+    return {
+      success: true,
+      status: OCRStatus.SUCCESS,
+      failureReason: 'UNCLASSIFIED_DOCUMENT',
+    };
+  }
+
+  private async validateAssignmentGuard(
+    fileBuffer: Buffer,
+    ocrResult: any,
+    classificationState: ClassificationResultState,
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+  ): Promise<{ allowed: boolean; failureReason?: string }> {
+    const {
+      documentId,
+      transactionId,
+      transactionServiceId,
+      userId,
+      fileName,
+      s3Key,
+      fileSize,
+      parentDocumentId,
+      isReplacement,
+    } = job.data;
+    const { activeRequirementId, requirementName, classificationAuditInfo } = classificationState;
+
+    if (!activeRequirementId || !isValidGuid(activeRequirementId)) {
+      return { allowed: true };
+    }
+
+    const contentHash = this.requirementDocumentGuardService.hashContent(fileBuffer);
+    const replacement = isReplacement ? 'OCR_RECLASSIFICATION' : 'DIRECT_UPLOAD';
+    const guarded = await this.requirementDocumentGuardService.withAssignmentGuard(
+      {
+        transactionId,
+        transactionServiceId,
+        requirementId: activeRequirementId,
+        documentId,
+        parentDocumentId: parentDocumentId || null,
+        fileName,
+        fileSize: Number(fileSize || fileBuffer.length),
+        contentHash,
+        source: parentDocumentId ? 'COMPOSITE_UPLOAD' : replacement,
+      },
+      async (decision, manager) => {
+        const documentRepository = manager.getRepository(DocumentEntity);
+        if (decision.allowed) {
+          await documentRepository.update(documentId, { contentHash });
         } else {
-          activeRequirementId = null;
-          requirementName = 'Unknown Requirement';
-        }
-      }
-
-      if (!activeRequirementId) {
-        const unclassifiedMessage =
-          'We could not identify a matching requirement for this document. It was moved to Other Files for manual review.';
-        await this.documentRepo.update(documentId, {
-          category: 'OTHER_FILES',
-          requirementId: null,
-          ocrProcessed: true,
-          ocrText: ocrResult.text.substring(0, 255),
-          ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
-          ocrProcessFailedReason: null,
-          classificationReviewStatus: classificationAuditInfo?.requiresManualReview
-            ? 'MANUAL_REVIEW'
-            : null,
-          classificationReviewReason: classificationReviewReason || null,
-          notes: `UNCLASSIFIED_DOCUMENT: ${unclassifiedMessage}`,
-          ocrProcessedDate: new Date(),
-        });
-
-        if (classificationAuditInfo) {
-          await this.classificationAuditService.logClassification({
-            documentId,
-            transactionId,
-            serviceId: resolvedServiceId,
+          await documentRepository.update(documentId, {
+            category: 'OTHER_FILES',
             requirementId: null,
-            requirementName: classificationReviewRequirementName || null,
-            confidence: classificationAuditInfo.confidence,
-            confidenceTier: classificationAuditInfo.confidenceTier,
-            resolutionMethod: classificationAuditInfo.resolutionMethod,
-            evidenceCategory: classificationAuditInfo.evidenceCategory,
-            preprocessingApplied,
-            wasRerouted: true,
-            rerouteReason: classificationReviewReason || 'No active requirement was resolved.',
-            requiresManualReview: true,
-          });
-        }
-
-        if (!job.data.parentDocumentId) {
-          await this.documentRoutingNotificationService.publish({
-            userId,
-            transactionId,
-            documentId,
-            fileName,
-            reason: 'UNCLASSIFIED',
-            requirementId: null,
-            requirementName: null,
-            message: unclassifiedMessage,
-            details: classificationResolutionMethod || 'UNRESOLVED',
-            link: `/transactions/${transactionId}`,
-          });
-        }
-
-        return {
-          success: true,
-          status: OCRStatus.SUCCESS,
-          failureReason: 'UNCLASSIFIED_DOCUMENT',
-        };
-      }
-
-      // 4b. Centralized duplicate and maxFiles guard.
-      if (activeRequirementId && isValidGuid(activeRequirementId)) {
-        const contentHash = this.requirementDocumentGuardService.hashContent(fileBuffer);
-        const replacement = job.data.isReplacement ? 'OCR_RECLASSIFICATION' : 'DIRECT_UPLOAD';
-        const guarded = await this.requirementDocumentGuardService.withAssignmentGuard(
-          {
-            transactionId,
-            transactionServiceId,
-            requirementId: activeRequirementId,
-            documentId,
-            parentDocumentId: job.data.parentDocumentId || null,
-            fileName,
-            fileSize: Number(job.data.fileSize || fileBuffer.length),
             contentHash,
-            source: job.data.parentDocumentId ? 'COMPOSITE_UPLOAD' : replacement,
-          },
-          async (decision, manager) => {
-            const documentRepository = manager.getRepository(DocumentEntity);
-            if (decision.allowed) {
-              await documentRepository.update(documentId, { contentHash });
-            } else {
-              await documentRepository.update(documentId, {
-                category: 'OTHER_FILES',
-                requirementId: null,
-                contentHash,
-                ocrProcessed: true,
-                ocrText: ocrResult.text.substring(0, 255),
-                ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
-                ocrProcessFailedReason: decision.message,
-                classificationReviewStatus: 'MANUAL_REVIEW',
-                classificationReviewReason: decision.message,
-                notes: decision.message,
-                ocrProcessedDate: new Date(),
-                updatedDate: new Date(),
-              });
-            }
-            return decision;
-          },
-        );
-
-        if (!guarded.decision.allowed) {
-          const failureReason = guarded.decision.message || 'Requirement assignment rejected.';
-          this.logger.warn(
-            `Document ${documentId} for transaction ${transactionId} was rerouted to OTHER_FILES: ${failureReason}`,
-          );
-
-          await this.classificationAuditService.logClassification({
-            documentId,
-            transactionId,
-            serviceId: resolvedServiceId,
-            requirementId: activeRequirementId,
-            requirementName,
-            confidence: classificationAuditInfo?.confidence,
-            confidenceTier: classificationAuditInfo?.confidenceTier,
-            resolutionMethod: classificationAuditInfo?.resolutionMethod,
-            wasRerouted: true,
-            rerouteReason: failureReason,
-            requiresManualReview: true,
+            ocrProcessed: true,
+            ocrText: ocrResult.text.substring(0, 255),
+            ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
+            ocrProcessFailedReason: decision.message,
+            classificationReviewStatus: 'MANUAL_REVIEW',
+            classificationReviewReason: decision.message,
+            notes: decision.message,
+            ocrProcessedDate: new Date(),
+            updatedDate: new Date(),
           });
-
-          await this.ocrHistoryRepo.save(
-            this.ocrHistoryRepo.create({
-              id: randomUUID().toUpperCase(),
-              documentId,
-              userId,
-              status: OCRHistoryStatus.FAILED_VALIDATION,
-              response: null,
-              payload: JSON.stringify({ fileName, s3Key, requirementId: activeRequirementId }),
-              errorMessage: failureReason,
-              timestamp: new Date(),
-            }),
-          );
-
-          if (guarded.decision.outcome === 'DUPLICATE' && !job.data.parentDocumentId) {
-            await this.documentRoutingNotificationService.publish({
-              userId,
-              transactionId,
-              documentId,
-              fileName,
-              reason: 'DUPLICATE',
-              requirementId: activeRequirementId,
-              requirementName: guarded.decision.requirementName || requirementName,
-              existingDocumentId: guarded.decision.existingDocumentId || null,
-              message: failureReason,
-              details: failureReason,
-              link: `/transactions/${transactionId}`,
-            });
-          }
-
-          return {
-            success: false,
-            status: OCRStatus.PROCESSING_FAILED,
-            failureReason,
-          };
         }
-      }
+        return decision;
+      },
+    );
 
-      // 5. Field Extraction
-      let extractedFields: { field: string; value: string | null; confidence: number }[] = [];
-      if (activeRequirementId && isValidGuid(activeRequirementId)) {
-        extractedFields = await this.extractionService.extractFields(
-          ocrResult.text,
-          activeRequirementId,
-          resolvedServiceId,
-        );
-        await this.extractionService.saveExtractedFields(documentId, extractedFields);
-      }
+    if (!guarded.decision.allowed) {
+      const failureReason = guarded.decision.message || 'Requirement assignment rejected.';
+      this.logger.warn(
+        `Document ${documentId} for transaction ${transactionId} was rerouted to OTHER_FILES: ${failureReason}`,
+      );
 
-      // 5b. Post-OCR Filename Reconciliation: Update document originalFileName if fileNameFormat contains extracted fields
-      let finalFileName = fileName;
-      if (activeRequirementId && extractedFields.length > 0) {
-        const req = await this.requirementRepo.findOne({
-          where: { id: activeRequirementId, deletedDate: IsNull() },
-        });
-        if (req?.fileNameFormat) {
-          const fieldMap = new Map<string, string>();
-          for (const ef of extractedFields) {
-            if (ef.field && ef.value) {
-              fieldMap.set(ef.field.toLowerCase().trim(), ef.value);
-            }
-          }
-
-          const titleNumber =
-            fieldMap.get('title no.') ||
-            fieldMap.get('title number') ||
-            fieldMap.get('title no') ||
-            undefined;
-          const aprn = fieldMap.get('aprn') || undefined;
-          const tin = fieldMap.get('tin') || undefined;
-          const notarizationDate =
-            fieldMap.get('notarization date') || fieldMap.get('notarized date') || undefined;
-          const orNumber =
-            fieldMap.get('or number') ||
-            fieldMap.get('official receipt number') ||
-            fieldMap.get('receipt number') ||
-            undefined;
-          const ownerName =
-            fieldMap.get("owner's name") ||
-            fieldMap.get('owner name') ||
-            fieldMap.get('client name') ||
-            undefined;
-          const idName = fieldMap.get('id name') || fieldMap.get('id type') || undefined;
-          const idNumber = fieldMap.get('id number') || undefined;
-          const buyerName =
-            fieldMap.get("buyer's name") ||
-            fieldMap.get('buyer name') ||
-            fieldMap.get('vendee/buyer') ||
-            undefined;
-
-          if (
-            titleNumber ||
-            aprn ||
-            tin ||
-            notarizationDate ||
-            orNumber ||
-            ownerName ||
-            idName ||
-            idNumber ||
-            buyerName
-          ) {
-            let txnNumber = 'TXN';
-            let applicantName = 'applicant';
-            if (transactionId) {
-              const tx = await this.transactionRepo.findOne({
-                where: { id: transactionId, deletedDate: IsNull() },
-                relations: ['user'],
-              });
-              if (tx?.transactionNumber) txnNumber = tx.transactionNumber;
-              if (tx?.user) {
-                applicantName = `${tx.user.firstName || ''}_${tx.user.lastName || ''}`
-                  .trim()
-                  .toLowerCase();
-              }
-            }
-
-            finalFileName = generateFileNameFromFormat(
-              req.fileNameFormat,
-              {
-                applicantName,
-                transactionNumber: txnNumber,
-                requirementName: req.name,
-                requirementCode: req.requirementCode,
-                documentName: req.name,
-                documentIdentifier: req.name,
-                titleNumber,
-                aprn,
-                tin,
-                notarizationDate,
-                orNumber,
-                ownerName,
-                idName,
-                idNumber,
-                buyerName,
-                date: new Date().toISOString().split('T')[0],
-              },
-              fileName,
-            );
-
-            this.logger.log(
-              `Reconciled document ${documentId} fileName from '${fileName}' to '${finalFileName}' based on extracted fields.`,
-            );
-          }
-        }
-      }
-
-      // 6. Update Document entity
-      await this.documentRepo.update(documentId, {
-        originalFileName: finalFileName,
-        ocrProcessed: true,
-        ocrText: ocrResult.text.substring(0, 255), // schema varchar(255)
-        ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
-        contentHash: this.requirementDocumentGuardService.hashContent(fileBuffer),
-        ocrProcessFailedReason: null,
-        ocrProcessedDate: new Date(),
+      await this.classificationAuditService.logClassification({
+        documentId,
+        transactionId,
+        serviceId: context.resolvedServiceId,
+        requirementId: activeRequirementId,
+        requirementName,
+        confidence: classificationAuditInfo?.confidence,
+        confidenceTier: classificationAuditInfo?.confidenceTier,
+        resolutionMethod: classificationAuditInfo?.resolutionMethod,
+        wasRerouted: true,
+        rerouteReason: failureReason,
+        requiresManualReview: true,
       });
 
-      // 7. Log to OCRRequestHistory
       await this.ocrHistoryRepo.save(
         this.ocrHistoryRepo.create({
           id: randomUUID().toUpperCase(),
           documentId,
           userId,
-          status: OCRHistoryStatus.SUCCESS,
-          response: JSON.stringify(extractedFields),
-          payload: JSON.stringify({
-            fileName: finalFileName,
-            s3Key,
-            serviceId: resolvedServiceId,
-            requirementId: activeRequirementId,
-          }),
-          errorMessage: null,
+          status: OCRHistoryStatus.FAILED_VALIDATION,
+          response: null,
+          payload: JSON.stringify({ fileName, s3Key, requirementId: activeRequirementId }),
+          errorMessage: failureReason,
           timestamp: new Date(),
         }),
       );
 
-      // 8. Record Audit Trail
+      if (guarded.decision.outcome === 'DUPLICATE' && !parentDocumentId) {
+        await this.documentRoutingNotificationService.publish({
+          userId,
+          transactionId,
+          documentId,
+          fileName,
+          reason: 'DUPLICATE',
+          requirementId: activeRequirementId,
+          requirementName: guarded.decision.requirementName || requirementName,
+          existingDocumentId: guarded.decision.existingDocumentId || null,
+          message: failureReason,
+          details: failureReason,
+          link: `/transactions/${transactionId}`,
+        });
+      }
+
+      return { allowed: false, failureReason };
+    }
+
+    return { allowed: true };
+  }
+
+  private async finalizeOcrSuccess(
+    fileBuffer: Buffer,
+    ocrResult: any,
+    classificationState: ClassificationResultState,
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+  ): Promise<OcrProcessResponse> {
+    const { documentId, userId, transactionId, s3Key, fileName, parentDocumentId } = job.data;
+    const { activeRequirementId, requirementName } = classificationState;
+
+    const { extractedFields, finalFileName } = await this.performExtraction(
+      documentId,
+      ocrResult.text,
+      activeRequirementId,
+      context.resolvedServiceId,
+      fileName,
+      transactionId,
+    );
+
+    await this.documentRepo.update(documentId, {
+      originalFileName: finalFileName,
+      ocrProcessed: true,
+      ocrText: ocrResult.text.substring(0, 255),
+      ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
+      contentHash: this.requirementDocumentGuardService.hashContent(fileBuffer),
+      ocrProcessFailedReason: null,
+      ocrProcessedDate: new Date(),
+    });
+
+    await this.ocrHistoryRepo.save(
+      this.ocrHistoryRepo.create({
+        id: randomUUID().toUpperCase(),
+        documentId,
+        userId,
+        status: OCRHistoryStatus.SUCCESS,
+        response: JSON.stringify(extractedFields),
+        payload: JSON.stringify({
+          fileName: finalFileName,
+          s3Key,
+          serviceId: context.resolvedServiceId,
+          requirementId: activeRequirementId,
+        }),
+        errorMessage: null,
+        timestamp: new Date(),
+      }),
+    );
+
+    await this.auditTrailService.create({
+      userId,
+      action: OCRAuditAction.EXTRACTION_COMPLETED,
+      entity: OCR_MODULE_NAME,
+      details: formatOcrSuccessAuditMessage({
+        transactionNumber: context.transactionNumber,
+        requirementName,
+        fileName: finalFileName,
+        fieldsExtracted: extractedFields.length,
+      }),
+      result: AuditTrailStatus.SUCCESS,
+    });
+
+    try {
+      await this.notificationQueue.add('ocr_status_update', {
+        triggerUserId: userId,
+        payload: {
+          userId,
+          type: 'OCR_STATUS_UPDATE',
+          event: 'OCR_STATUS_UPDATE',
+          documentId,
+          parentDocumentId,
+          fileName: finalFileName,
+          status: 'Completed',
+          message: `OCR processing completed for ${finalFileName}`,
+          details: null,
+          link: null,
+        },
+      });
+    } catch (emitErr: any) {
+      this.logger.warn(
+        `Failed to emit per-document OCR_STATUS_UPDATE for ${documentId}: ${emitErr.message}`,
+      );
+    }
+
+    this.logger.log(`OCR processing completed successfully for documentId=${documentId}`);
+    return {
+      success: true,
+      status: OCRStatus.SUCCESS,
+      extractedCount: extractedFields.length,
+    };
+  }
+
+  private async handleProcessError(
+    error: any,
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+  ): Promise<void> {
+    const { documentId, userId, transactionId, fileName, s3Key, parentDocumentId } = job.data;
+    this.logger.error(
+      `Error processing OCR for documentId=${documentId}: ${error.message}`,
+      error.stack,
+    );
+
+    const maxAttempts = Number(job.opts?.attempts || 1);
+    const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts;
+    if (isFinalAttempt) {
+      await this.documentRepo.update(documentId, {
+        ocrProcessed: true,
+        ocrProcessFailedReason: `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message}`,
+        notes: 'OCR - Processing Failed',
+        ocrProcessedDate: new Date(),
+      });
+    } else {
+      await this.documentRepo.update(documentId, {
+        ocrProcessed: false,
+        ocrProcessFailedReason: null,
+        notes: `OCR - Retrying (${(job.attemptsMade || 0) + 1}/${maxAttempts})`,
+      });
+    }
+
+    await this.ocrHistoryRepo.save(
+      this.ocrHistoryRepo.create({
+        documentId,
+        userId,
+        status: OCRHistoryStatus.FAILED_OCR,
+        response: null,
+        payload: JSON.stringify({ fileName, s3Key }),
+        errorMessage: error.message,
+        timestamp: new Date(),
+      }),
+    );
+
+    if (isFinalAttempt) {
+      const failureMetadata = getOcrProcessingFailureMetadata(error.message);
+
       await this.auditTrailService.create({
         userId,
-        action: OCRAuditAction.EXTRACTION_COMPLETED,
+        action: OCRAuditAction.PROCESSING_FAILED,
         entity: OCR_MODULE_NAME,
-        details: formatOcrSuccessAuditMessage({
-          transactionNumber,
-          requirementName,
-          fileName: finalFileName,
-          fieldsExtracted: extractedFields.length,
+        details: formatOcrFailureAuditMessage({
+          transactionNumber: context.transactionNumber,
+          requirementName: context.requirementName,
+          fileName,
+          failureReason: failureMetadata.message,
         }),
-        result: AuditTrailStatus.SUCCESS,
+        result: AuditTrailStatus.ERROR,
       });
 
-      // 9. Emit per-document OCR_STATUS_UPDATE so the frontend progress widget updates this item
       try {
         await this.notificationQueue.add('ocr_status_update', {
           triggerUserId: userId,
@@ -658,156 +734,278 @@ export class OcrProcessor extends WorkerHost {
             type: 'OCR_STATUS_UPDATE',
             event: 'OCR_STATUS_UPDATE',
             documentId,
-            fileName: finalFileName,
-            status: 'Completed',
-            message: `OCR processing completed for ${finalFileName}`,
-            details: null,
-            link: null,
+            parentDocumentId,
+            fileName,
+            status: OCRStatus.PROCESSING_FAILED,
+            reasonCode: failureMetadata.reasonCode,
+            message: failureMetadata.message,
+            details: failureMetadata.message,
+            canReplace: failureMetadata.canReplace,
+            canRetry: failureMetadata.canRetry,
+            link: `/transactions/${transactionId}`,
           },
         });
-      } catch (emitErr: any) {
+      } catch (notificationError: any) {
         this.logger.warn(
-          `Failed to emit per-document OCR_STATUS_UPDATE for ${documentId}: ${emitErr.message}`,
+          `Failed to notify processing failure for ${documentId}: ${notificationError.message}`,
         );
       }
+    }
 
-      this.logger.log(`OCR processing completed successfully for documentId=${documentId}`);
-      return {
-        success: true,
-        status: OCRStatus.SUCCESS,
-        extractedCount: extractedFields.length,
-      };
-    } catch (error: any) {
-      this.logger.error(
-        `Error processing OCR for documentId=${documentId}: ${error.message}`,
-        error.stack,
-      );
-
-      // Persist failure info on document
-      const maxAttempts = Number(job.opts?.attempts || 1);
-      const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts;
-      if (isFinalAttempt) {
-        await this.documentRepo.update(documentId, {
-          ocrProcessed: true,
-          ocrProcessFailedReason: `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message}`,
-          notes: 'OCR - Processing Failed',
-          ocrProcessedDate: new Date(),
-        });
-      } else {
-        await this.documentRepo.update(documentId, {
-          ocrProcessed: false,
-          ocrProcessFailedReason: null,
-          notes: `OCR - Retrying (${(job.attemptsMade || 0) + 1}/${maxAttempts})`,
-        });
-      }
-
-      // Log to OCRRequestHistory
-      await this.ocrHistoryRepo.save(
-        this.ocrHistoryRepo.create({
+    try {
+      await this.notificationQueue.add('ocr_status_update', {
+        triggerUserId: userId,
+        payload: {
+          userId,
+          type: 'OCR_STATUS_UPDATE',
+          event: 'OCR_STATUS_UPDATE',
           documentId,
-          userId,
-          status: OCRHistoryStatus.FAILED_OCR,
-          response: null,
-          payload: JSON.stringify({ fileName, s3Key }),
-          errorMessage: error.message,
-          timestamp: new Date(),
-        }),
+          parentDocumentId,
+          fileName,
+          status: 'Error',
+          message: `OCR processing failed: ${error.message}`,
+          details: null,
+          link: null,
+        },
+      });
+    } catch (emitErr: any) {
+      this.logger.warn(
+        `Failed to emit per-document OCR_STATUS_UPDATE error for ${documentId}: ${emitErr.message}`,
       );
+    }
+  }
 
-      if (isFinalAttempt) {
-        const failureMetadata = getOcrProcessingFailureMetadata(error.message);
-
-        // Record Audit Trail only once the retry budget is exhausted.
-        await this.auditTrailService.create({
-          userId,
-          action: OCRAuditAction.PROCESSING_FAILED,
-          entity: OCR_MODULE_NAME,
-          details: formatOcrFailureAuditMessage({
-            transactionNumber,
-            requirementName,
-            fileName,
-            failureReason: failureMetadata.message,
-          }),
-          result: AuditTrailStatus.ERROR,
-        });
-
-        try {
-          await this.notificationQueue.add('ocr_status_update', {
-            triggerUserId: userId,
-            payload: {
-              userId,
-              type: 'OCR_STATUS_UPDATE',
-              event: 'OCR_STATUS_UPDATE',
-              documentId,
-              fileName,
-              status: OCRStatus.PROCESSING_FAILED,
-              reasonCode: failureMetadata.reasonCode,
-              message: failureMetadata.message,
-              details: failureMetadata.message,
-              canReplace: failureMetadata.canReplace,
-              canRetry: failureMetadata.canRetry,
-              link: `/transactions/${transactionId}`,
-            },
-          });
-        } catch (notificationError: any) {
-          this.logger.warn(
-            `Failed to notify processing failure for ${documentId}: ${notificationError.message}`,
-          );
-        }
-      }
-
-      // Emit per-document OCR_STATUS_UPDATE for error so the frontend widget updates this item
+  private async finalizeParentCompletion(job: Job<OcrJobData>): Promise<void> {
+    if (job.data.parentDocumentId) {
       try {
-        await this.notificationQueue.add('ocr_status_update', {
-          triggerUserId: userId,
-          payload: {
-            userId,
-            type: 'OCR_STATUS_UPDATE',
-            event: 'OCR_STATUS_UPDATE',
-            documentId,
-            fileName,
-            status: 'Error',
-            message: `OCR processing failed: ${error.message}`,
-            details: null,
-            link: null,
-          },
+        await this.parentOcrCompletionService.completeParentIfReady({
+          parentDocumentId: job.data.parentDocumentId,
+          userId: job.data.userId,
+          transactionId: job.data.transactionId,
         });
-      } catch (emitErr: any) {
-        this.logger.warn(
-          `Failed to emit per-document OCR_STATUS_UPDATE error for ${documentId}: ${emitErr.message}`,
+      } catch (error: unknown) {
+        this.logger.error(
+          `Failed to finalize composite parent status: parentId=${job.data.parentDocumentId}, error=${(error as Error).message}`,
         );
-      }
-
-      // Re-throw so BullMQ can handle retry/DLQ if configured, but document is preserved
-      throw error;
-    } finally {
-      if (job.data.parentDocumentId) {
-        try {
-          await this.parentOcrCompletionService.completeParentIfReady({
-            parentDocumentId: job.data.parentDocumentId,
-            userId,
-            transactionId,
-          });
-        } catch (error: unknown) {
-          this.logger.error(
-            `Failed to finalize composite parent status: parentId=${job.data.parentDocumentId}, error=${(error as Error).message}`,
-          );
-        }
       }
     }
   }
 
-  // SONARQUBE ISSUE: Async method 'handleUnreadableDocument' has too many parameters (8). Maximum allowed is 7.
-  private async handleUnreadableDocument(
-    documentId: string,
-    userId: string,
-    transactionId: string,
-    requirementName: string,
+  async process(job: Job<OcrJobData>): Promise<OcrProcessResponse> {
+    const context = await this.resolveServiceAndRequirementContext(job.data);
+    this.logger.log(
+      `Starting OCR processing for documentId=${job.data.documentId}, file=${job.data.fileName}`,
+    );
+
+    try {
+      const fileRes = await this.downloadAndValidateFile(job, context);
+      if (!fileRes.isReadable || !fileRes.fileBuffer) {
+        return {
+          success: false,
+          status: OCRStatus.NOT_READABLE,
+          failureReason: fileRes.failureReason,
+        };
+      }
+
+      const ocrRes = await this.executeOcrPipeline(fileRes.fileBuffer, job, context);
+      if (!ocrRes.success || !ocrRes.ocrResult) {
+        return {
+          success: false,
+          status: OCRStatus.NOT_READABLE,
+          failureReason: ocrRes.failureReason,
+        };
+      }
+
+      const classificationState = await this.performDocumentClassification(
+        ocrRes.ocrResult,
+        Boolean(ocrRes.preprocessingApplied),
+        job,
+        context,
+      );
+
+      if (!classificationState.activeRequirementId) {
+        return await this.handleUnclassifiedDocument(
+          ocrRes.ocrResult,
+          Boolean(ocrRes.preprocessingApplied),
+          classificationState,
+          job,
+          context,
+        );
+      }
+
+      const guardRes = await this.validateAssignmentGuard(
+        fileRes.fileBuffer,
+        ocrRes.ocrResult,
+        classificationState,
+        job,
+        context,
+      );
+      if (!guardRes.allowed) {
+        return {
+          success: false,
+          status: OCRStatus.PROCESSING_FAILED,
+          failureReason: guardRes.failureReason,
+        };
+      }
+
+      return await this.finalizeOcrSuccess(
+        fileRes.fileBuffer,
+        ocrRes.ocrResult,
+        classificationState,
+        job,
+        context,
+      );
+    } catch (error: any) {
+      await this.handleProcessError(error, job, context);
+      throw error;
+    } finally {
+      await this.finalizeParentCompletion(job);
+    }
+  }
+
+  private async resolveDynamicFileName(
     fileName: string,
-    failureReason: string,
-    serviceId?: string | null,
-    requirementId?: string | null,
-  ): Promise<void> {
+    activeRequirementId: string | null,
+    extractedFields: { field: string; value: string | null; confidence: number }[],
+    transactionId?: string,
+  ): Promise<string> {
+    if (!activeRequirementId || extractedFields.length === 0) return fileName;
+
+    const req = await this.requirementRepo.findOne({
+      where: { id: activeRequirementId, deletedDate: IsNull() },
+    });
+
+    if (!req?.fileNameFormat) return fileName;
+
+    const fieldMap = new Map<string, string>();
+    for (const ef of extractedFields) {
+      if (ef.field && ef.value) {
+        fieldMap.set(ef.field.toLowerCase().trim(), ef.value);
+      }
+    }
+
+    const titleNumber =
+      fieldMap.get('title no.') ||
+      fieldMap.get('title number') ||
+      fieldMap.get('title no') ||
+      undefined;
+    const aprn = fieldMap.get('aprn') || undefined;
+    const tin = fieldMap.get('tin') || undefined;
+    const notarizationDate =
+      fieldMap.get('notarization date') || fieldMap.get('notarized date') || undefined;
+    const orNumber =
+      fieldMap.get('or number') ||
+      fieldMap.get('official receipt number') ||
+      fieldMap.get('receipt number') ||
+      undefined;
+    const ownerName =
+      fieldMap.get("owner's name") ||
+      fieldMap.get('owner name') ||
+      fieldMap.get('client name') ||
+      undefined;
+    const idName = fieldMap.get('id name') || fieldMap.get('id type') || undefined;
+    const idNumber = fieldMap.get('id number') || undefined;
+    const buyerName =
+      fieldMap.get("buyer's name") ||
+      fieldMap.get('buyer name') ||
+      fieldMap.get('vendee/buyer') ||
+      undefined;
+
+    if (
+      !titleNumber &&
+      !aprn &&
+      !tin &&
+      !notarizationDate &&
+      !orNumber &&
+      !ownerName &&
+      !idName &&
+      !idNumber &&
+      !buyerName
+    ) {
+      return fileName;
+    }
+
+    let txnNumber = 'TXN';
+    let applicantName = 'applicant';
+    if (transactionId) {
+      const tx = await this.transactionRepo.findOne({
+        where: { id: transactionId, deletedDate: IsNull() },
+        relations: ['user'],
+      });
+      if (tx?.transactionNumber) txnNumber = tx.transactionNumber;
+      if (tx?.user) {
+        applicantName = `${tx.user.firstName || ''}_${tx.user.lastName || ''}`.trim().toLowerCase();
+      }
+    }
+
+    return generateFileNameFromFormat(
+      req.fileNameFormat,
+      {
+        applicantName,
+        transactionNumber: txnNumber,
+        requirementName: req.name,
+        requirementCode: req.requirementCode,
+        documentName: req.name,
+        documentIdentifier: req.name,
+        titleNumber,
+        aprn,
+        tin,
+        notarizationDate,
+        orNumber,
+        ownerName,
+        idName,
+        idNumber,
+        buyerName,
+        date: new Date().toISOString().split('T')[0],
+      },
+      fileName,
+    );
+  }
+
+  private async performExtraction(
+    documentId: string,
+    ocrText: string,
+    activeRequirementId: string | null,
+    resolvedServiceId: string | null,
+    fileName: string,
+    transactionId?: string,
+  ): Promise<{
+    extractedFields: { field: string; value: string | null; confidence: number }[];
+    finalFileName: string;
+  }> {
+    let extractedFields: { field: string; value: string | null; confidence: number }[] = [];
+    if (activeRequirementId && isValidGuid(activeRequirementId)) {
+      extractedFields = await this.extractionService.extractFields(
+        ocrText,
+        activeRequirementId,
+        resolvedServiceId,
+      );
+      await this.extractionService.saveExtractedFields(documentId, extractedFields);
+    }
+
+    const finalFileName = await this.resolveDynamicFileName(
+      fileName,
+      activeRequirementId,
+      extractedFields,
+      transactionId,
+    );
+
+    return { extractedFields, finalFileName };
+  }
+
+  private async handleUnreadableDocument(params: UnreadableDocumentParams): Promise<void> {
+    const {
+      documentId,
+      userId,
+      transactionId,
+      requirementName,
+      fileName,
+      failureReason,
+      serviceId,
+      requirementId,
+      parentDocumentId,
+    } = params;
+
     // 1. Update Document entity
     await this.documentRepo.update(documentId, {
       ocrProcessed: true,
@@ -873,6 +1071,7 @@ export class OcrProcessor extends WorkerHost {
           type: 'OCR_STATUS_UPDATE',
           event: 'OCR_STATUS_UPDATE',
           documentId,
+          parentDocumentId: parentDocumentId,
           fileName,
           status: OCRStatus.NOT_READABLE,
           reasonCode: failureMetadata.reasonCode,

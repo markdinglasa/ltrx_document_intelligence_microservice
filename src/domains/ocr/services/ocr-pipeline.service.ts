@@ -14,7 +14,6 @@ export class OcrPipelineService {
     private readonly textractService: TextractService,
   ) {}
 
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 17 to the 15 allowed. [+10 locations]sonarqube(typescript:S3776)
   async processOcrWithLayoutFallback(
     fileBuffer: Buffer,
     fileName: string,
@@ -26,127 +25,18 @@ export class OcrPipelineService {
     let pages: Buffer[] = [];
 
     if (isPdf) {
-      try {
-        const pageCount = await this.documentImagePreprocessorService.getPdfPageCount(fileBuffer);
-
-        if (pageCount > 3000) {
-          throw new Error(
-            'DOCUMENT_PAGE_LIMIT_EXCEEDED: Document exceeds the maximum limit of 3000 pages for processing.',
-          );
-        }
-
-        if ((pageCount > 5 || fileBuffer.length > 5 * 1024 * 1024) && s3Key) {
-          this.logger.log(
-            `Document has ${pageCount} pages or is greater than 5MB. Routing directly to asynchronous Textract API to avoid rate limits.`,
-          );
-          const asyncResult = await this.textractService.extractTextFromS3(s3Key);
-          return { ...asyncResult, preprocessingApplied: false };
-        }
-
-        pages = await this.documentImagePreprocessorService.rasterizePdf(fileBuffer);
-        // Empty array means pdftoppm is unavailable on this host (binary absent).
-        // Treat this the same as a rasterization failure and go straight to Textract.
-        if (pages.length === 0) {
-          if (s3Key) {
-            const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
-            return { ...fallbackResult, preprocessingApplied: false };
-          }
-          this.logger.error(
-            'PDF rasterization failed and no S3 key provided. Cannot use sync Textract API with PDFs.',
-          );
-          throw new Error('PDF rasterization failed and no s3Key provided for async fallback.');
-        }
-      } catch (error: unknown) {
-        if ((error as Error).message.includes('DOCUMENT_PAGE_LIMIT_EXCEEDED')) {
-          throw error;
-        }
-        this.logger.warn(
-          `PDF rasterization failed, falling back to basic OCR: ${(error as Error).message}`,
-        );
-        if (s3Key) {
-          const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
-          return {
-            ...fallbackResult,
-            preprocessingApplied: false,
-          };
-        }
-        // If no s3Key is provided, we cannot fallback to sync API for PDFs
-        this.logger.error(
-          'PDF rasterization failed and no S3 key provided. Cannot use sync Textract API with PDFs.',
-        );
-        throw new Error('PDF rasterization failed and no s3Key provided for async fallback.');
+      const pdfHandling = await this.handlePdfPages(fileBuffer, s3Key);
+      if (pdfHandling.isFallback) {
+        return pdfHandling.fallbackResult;
       }
+      pages = pdfHandling.pages;
     } else {
       pages = [fileBuffer];
     }
 
     const limitPages = pLimit(5);
     const pageResults = await Promise.all(
-      pages.map((page, index) =>
-        limitPages(async () => {
-          const pageFileName = isPdf ? `page_${index + 1}.jpg` : fileName;
-          // 1. Layout Analysis
-          const layout = await this.idLayoutAnalysisService.analyzeLayout(page, pageFileName);
-          const preprocessingApplied = !layout.normalizedPage.equals(page);
-
-          // 2. OCR Original
-          let originalOcrResult: any = null;
-          const compressedPage =
-            await this.documentImagePreprocessorService.compressForTextract(page);
-          originalOcrResult = await this.textractService
-            .extractText(compressedPage)
-            .catch((error) => {
-              this.logger.warn(`OCR failed for original page ${index + 1}: ${error.message}`);
-              return null;
-            });
-
-          // 3. OCR Enhanced + Crops
-          let enhancedOcrResult: any = null;
-          if (preprocessingApplied) {
-            const compressedEnhanced =
-              await this.documentImagePreprocessorService.compressForTextract(
-                layout.normalizedPage,
-              );
-            enhancedOcrResult = await this.textractService
-              .extractText(compressedEnhanced)
-              .catch((error) => {
-                this.logger.warn(`OCR failed for enhanced page ${index + 1}: ${error.message}`);
-                return null;
-              });
-          } else {
-            // If no preprocessing was applied, the enhanced image is identical to the original image.
-            // Reuse the original result to save an unnecessary AWS API call.
-            enhancedOcrResult = originalOcrResult;
-          }
-
-          const limitCrops = pLimit(3);
-          const cropOcrs = await Promise.all(
-            layout.regions.map((r, i) =>
-              limitCrops(() =>
-                // SONARQUBE ISSUE: Refactor this code to not nest functions more than 5 levels deep. [+5 locations]
-                this.textractService.extractText(r.buffer).catch((error) => {
-                  this.logger.warn(
-                    `OCR failed for crop ${i} of page ${index + 1}: ${error.message}`,
-                  );
-                  return null;
-                }),
-              ),
-            ),
-          );
-
-          // Merge enhanced and crops
-          const mergedEnhanced = this.mergeOcrResults(enhancedOcrResult, cropOcrs.filter(Boolean));
-
-          // 4. Select best
-          if (preprocessingApplied && originalOcrResult) {
-            const originalScore = this.scoreOcrResult(originalOcrResult);
-            const enhancedScore = this.scoreOcrResult(mergedEnhanced);
-            return enhancedScore > originalScore ? mergedEnhanced : originalOcrResult;
-          }
-
-          return mergedEnhanced || originalOcrResult;
-        }),
-      ),
+      pages.map((page, index) => limitPages(() => this.processPage(page, index, fileName, isPdf))),
     );
 
     // Merge all pages
@@ -192,7 +82,7 @@ export class OcrPipelineService {
     if (!base && others.length === 0) return null;
     if (!base) base = { text: '', confidence: 0, blocks: [] };
 
-    const lines = new Set(base.blocks.map((b: any) => b.text.trim()));
+    const lines = new Set<string>(base.blocks.map((b: any) => b.text.trim()));
     const allBlocks = [...base.blocks];
     let totalConfidence = base.confidence * base.blocks.length;
 
@@ -206,7 +96,7 @@ export class OcrPipelineService {
         }
       }
     }
-    //SONARQUBE ISSUE: Using `join()` for Array.from(lines) will use Object's default stringification format ('[object Object]') when stringified.sonarqube(typescript:S6551)
+
     const fullText = Array.from(lines).join('\n');
     const avgConfidence = allBlocks.length > 0 ? totalConfidence / allBlocks.length : 0;
 
@@ -220,5 +110,140 @@ export class OcrPipelineService {
   private scoreOcrResult(result: any): number {
     if (!result?.text) return 0;
     return result.confidence * result.text.length;
+  }
+
+  private async processPage(
+    page: Buffer,
+    index: number,
+    fileName: string,
+    isPdf: boolean,
+  ): Promise<any> {
+    const pageFileName = isPdf ? `page_${index + 1}.jpg` : fileName;
+    // 1. Layout Analysis
+    const layout = await this.idLayoutAnalysisService.analyzeLayout(page, pageFileName);
+    const preprocessingApplied = !layout.normalizedPage.equals(page);
+
+    // 2. OCR Original
+    const compressedPage = await this.documentImagePreprocessorService.compressForTextract(page);
+    const originalOcrResult = await this.textractService
+      .extractText(compressedPage)
+      .catch((error) => {
+        this.logger.warn(`OCR failed for original page ${index + 1}: ${error.message}`);
+        return null;
+      });
+
+    // 3. OCR Enhanced + Crops
+    let enhancedOcrResult: any = null;
+    if (preprocessingApplied) {
+      const compressedEnhanced = await this.documentImagePreprocessorService.compressForTextract(
+        layout.normalizedPage,
+      );
+      enhancedOcrResult = await this.textractService
+        .extractText(compressedEnhanced)
+        .catch((error) => {
+          this.logger.warn(`OCR failed for enhanced page ${index + 1}: ${error.message}`);
+          return null;
+        });
+    } else {
+      // If no preprocessing was applied, the enhanced image is identical to the original image.
+      // Reuse the original result to save an unnecessary AWS API call.
+      enhancedOcrResult = originalOcrResult;
+    }
+
+    const cropOcrs = await this.processRegionCrops(layout.regions, index);
+
+    // Merge enhanced and crops
+    const mergedEnhanced = this.mergeOcrResults(enhancedOcrResult, cropOcrs.filter(Boolean));
+
+    // 4. Select best
+    if (preprocessingApplied && originalOcrResult) {
+      const originalScore = this.scoreOcrResult(originalOcrResult);
+      const enhancedScore = this.scoreOcrResult(mergedEnhanced);
+      return enhancedScore > originalScore ? mergedEnhanced : originalOcrResult;
+    }
+
+    return mergedEnhanced || originalOcrResult;
+  }
+
+  private async processRegionCrops(regions: any[], pageIndex: number): Promise<any[]> {
+    const limitCrops = pLimit(3);
+    return Promise.all(
+      regions.map((r, i) => limitCrops(() => this.processRegionCrop(r, pageIndex, i))),
+    );
+  }
+
+  private async processRegionCrop(region: any, pageIndex: number, cropIndex: number): Promise<any> {
+    return this.textractService.extractText(region.buffer).catch((error) => {
+      this.logger.warn(
+        `OCR failed for crop ${cropIndex} of page ${pageIndex + 1}: ${error.message}`,
+      );
+      return null;
+    });
+  }
+
+  private async handlePdfPages(
+    fileBuffer: Buffer,
+    s3Key?: string,
+  ): Promise<{ pages: Buffer[]; isFallback: boolean; fallbackResult?: any }> {
+    try {
+      const pageCount = await this.documentImagePreprocessorService.getPdfPageCount(fileBuffer);
+
+      if (pageCount > 3000) {
+        throw new Error(
+          'DOCUMENT_PAGE_LIMIT_EXCEEDED: Document exceeds the maximum limit of 3000 pages for processing.',
+        );
+      }
+
+      if ((pageCount > 5 || fileBuffer.length > 5 * 1024 * 1024) && s3Key) {
+        this.logger.log(
+          `Document has ${pageCount} pages or is greater than 5MB. Routing directly to asynchronous Textract API to avoid rate limits.`,
+        );
+        const asyncResult = await this.textractService.extractTextFromS3(s3Key);
+        return {
+          pages: [],
+          isFallback: true,
+          fallbackResult: { ...asyncResult, preprocessingApplied: false },
+        };
+      }
+
+      const pages = await this.documentImagePreprocessorService.rasterizePdf(fileBuffer);
+      if (pages.length === 0) {
+        if (s3Key) {
+          const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
+          return {
+            pages: [],
+            isFallback: true,
+            fallbackResult: { ...fallbackResult, preprocessingApplied: false },
+          };
+        }
+        this.logger.error(
+          'PDF rasterization failed and no S3 key provided. Cannot use sync Textract API with PDFs.',
+        );
+        throw new Error('PDF rasterization failed and no s3Key provided for async fallback.');
+      }
+      return { pages, isFallback: false };
+    } catch (error: unknown) {
+      if ((error as Error).message.includes('DOCUMENT_PAGE_LIMIT_EXCEEDED')) {
+        throw error;
+      }
+      this.logger.warn(
+        `PDF rasterization failed, falling back to basic OCR: ${(error as Error).message}`,
+      );
+      if (s3Key) {
+        const fallbackResult = await this.textractService.extractTextFromS3(s3Key);
+        return {
+          pages: [],
+          isFallback: true,
+          fallbackResult: {
+            ...fallbackResult,
+            preprocessingApplied: false,
+          },
+        };
+      }
+      this.logger.error(
+        'PDF rasterization failed and no S3 key provided. Cannot use sync Textract API with PDFs.',
+      );
+      throw new Error('PDF rasterization failed and no s3Key provided for async fallback.');
+    }
   }
 }

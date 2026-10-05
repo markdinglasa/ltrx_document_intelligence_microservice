@@ -77,36 +77,10 @@ export class ParentOcrCompletionService {
       return { state: 'PENDING', childCount: children.length };
     }
 
-    const failedChild = children.find(
-      (child) => child.category !== 'OTHER_FILES' && child.ocrProcessFailedReason,
-    );
-    if (failedChild?.ocrProcessFailedReason) {
-      const failureReason = failedChild.ocrProcessFailedReason;
-      const failure = getOcrFailureMetadata(failureReason);
-      await this.documentRepo.update(input.parentDocumentId, {
-        ocrProcessed: true,
-        ocrProcessFailedReason: failureReason,
-        notes: 'OCR - Needs Replacement',
-        ocrProcessedDate: new Date(),
-      });
-      await this.emitOcrStatus(input.parentDocumentId, input.userId, input.transactionId, parent, {
-        status:
-          failure.canReplace && !failure.canRetry
-            ? OCRStatus.NOT_READABLE
-            : OCRStatus.PROCESSING_FAILED,
-        reasonCode: failure.reasonCode,
-        message: failure.message,
-        canReplace: failure.canReplace,
-        canRetry: failure.canRetry,
-      });
-      this.logger.log(
-        `Finalized parent OCR error: parentId=${input.parentDocumentId}, childCount=${children.length}, reasonCode=${failure.reasonCode}`,
-      );
-      return { state: 'ERROR', childCount: children.length };
-    }
-
+    const failedChildren = children.filter((child) => child.ocrProcessFailedReason);
     const otherFileChildren = children.filter((child) => child.category === 'OTHER_FILES');
-    if (otherFileChildren.length > 0) {
+
+    if (failedChildren.length > 0 || otherFileChildren.length > 0) {
       const fileNames = otherFileChildren
         .map((d) => d.originalFileName || 'Unknown file')
         .join(', ');
@@ -119,42 +93,63 @@ export class ParentOcrCompletionService {
 
       const reviewReasonMessages = buildReviewReasonMessages(uniqueReasons);
 
-      const message = otherFileChildren.length === 1
-        ? `1 page could not be automatically matched to a checklist requirement and was moved to Other Files for manual review.`
-        : `${otherFileChildren.length} pages could not be automatically matched to checklist requirements and were moved to Other Files for manual review.`;
+      let message = 'Some documents require your attention.';
+      if (otherFileChildren.length > 0 && failedChildren.length === 0) {
+         message = otherFileChildren.length === 1
+          ? `1 page could not be automatically matched to a checklist requirement and was moved to Other Files for manual review.`
+          : `${otherFileChildren.length} pages could not be automatically matched to checklist requirements and were moved to Other Files for manual review.`;
+      } else if (otherFileChildren.length === 0 && failedChildren.length > 0) {
+         message = `${failedChildren.length} document(s) failed text extraction.`;
+      }
 
       const details = [
-        `Affected file(s): ${fileNames}.`,
+        otherFileChildren.length > 0 ? `Affected file(s): ${fileNames}.` : '',
         ...reviewReasonMessages,
         `Please review these documents manually and re-assign them to the correct requirement, or replace them if the scan quality is poor.`,
-      ].join(' ');
+      ].filter(Boolean).join(' ');
 
       await this.documentRepo.update(input.parentDocumentId, {
         ocrProcessed: true,
-        ocrProcessFailedReason: null,
+        ocrProcessFailedReason: null, // Parent is not terminal error if it has children
         notes: 'OCR - Completed with Warnings',
         ocrProcessedDate: new Date(),
         category: 'COMPOSITE',
         requirementId: null,
       });
+
       await this.documentRoutingNotificationService.publish({
         userId: input.userId,
         transactionId: input.transactionId,
         documentId: input.parentDocumentId,
         fileName: parent.originalFileName || 'document',
-        reason: 'UNCLASSIFIED',
+        reason: 'UNCLASSIFIED', // triggers warning handler
         message,
         details,
         reviewReasonCodes: Array.from(uniqueReasons),
         affectedFileCount: otherFileChildren.length,
         link: `/transactions/${input.transactionId}`,
-        children: otherFileChildren.map((c) => ({
-          documentId: c.id,
-          fileName: c.originalFileName || 'Unknown page',
-        })),
+        children: children.map((c) => {
+          let status = 'Completed';
+          let message = 'Processed';
+          if (c.ocrProcessFailedReason) {
+            status = 'Error';
+            message = c.ocrProcessFailedReason;
+          } else if (c.category === 'OTHER_FILES') {
+            status = 'Manual Mapping Required';
+            message = 'Unclassified';
+          }
+          return {
+            documentId: c.id,
+            fileName: c.originalFileName || 'Unknown page',
+            status,
+            message,
+            category: c.category,
+            requirementId: c.requirementId,
+          };
+        }),
       });
       this.logger.log(
-        `Finalized parent OCR warning: parentId=${input.parentDocumentId}, childCount=${children.length}, affected=${otherFileChildren.length}`,
+        `Finalized parent OCR warning: parentId=${input.parentDocumentId}, childCount=${children.length}, failed=${failedChildren.length}, affected=${otherFileChildren.length}`,
       );
       return { state: 'WARNING', childCount: children.length };
     }

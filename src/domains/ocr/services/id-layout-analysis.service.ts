@@ -44,7 +44,7 @@ export class IdLayoutAnalysisService {
    *
    * Returns `null` when OpenCV is unavailable so callers can skip gracefully.
    */
-  private async getCv(): Promise<any | null> {
+  private async getCv(): Promise<cv.CV | null> {
     // Already attempted — return cached outcome immediately (no extra logging).
     if (this.cvInitialized !== null) {
       return this.cvInitError ? null : this.cvInstance;
@@ -65,7 +65,7 @@ export class IdLayoutAnalysisService {
       }
 
       if (typeof resolved?.Mat !== 'function') {
-        throw new Error('cv.Mat is not a constructor — OpenCV WASM did not fully initialize');
+        throw new TypeError('cv.Mat is not a constructor — OpenCV WASM did not fully initialize');
       }
 
       this.cvInstance = resolved;
@@ -80,7 +80,70 @@ export class IdLayoutAnalysisService {
     return this.cvInitError ? null : this.cvInstance;
   }
 
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 18 to the 15 allowed. [+11 locations]sonarqube(typescript:S3776)
+  private filterValidRegions(cvModule: any, contours: any, imageArea: number): any[] {
+    const regions: any[] = [];
+    for (let i = 0; i < contours.size(); ++i) {
+      const contour = contours.get(i);
+      const area = cvModule.contourArea(contour);
+
+      // Filter out small noise (must be at least 5% of the page)
+      const minArea = imageArea * 0.05;
+      if (area < minArea) continue;
+
+      const rect = cvModule.boundingRect(contour);
+      // ID card aspect ratio is typically ~1.58
+      const aspectRatio = Math.max(rect.width / rect.height, rect.height / rect.width);
+      if (aspectRatio < 1.2 || aspectRatio > 2.2) continue;
+
+      // Calculate rectangularity (area of contour / area of bounding box)
+      const rectangularity = area / (rect.width * rect.height);
+      if (rectangularity < 0.7) continue;
+
+      // AWS Textract minimum dimensions are 50x50 pixels
+      if (rect.width < 50 || rect.height < 50) continue;
+
+      regions.push({
+        rect,
+        area,
+        aspectRatio,
+        rectangularity,
+      });
+    }
+    return regions;
+  }
+
+  private removeOverlappingRegions(regions: any[]): any[] {
+    const filteredRegions: any[] = [];
+    for (const region of regions) {
+      let isOverlap = false;
+      for (const existing of filteredRegions) {
+        const overlapX = Math.max(
+          0,
+          Math.min(region.rect.x + region.rect.width, existing.rect.x + existing.rect.width) -
+            Math.max(region.rect.x, existing.rect.x),
+        );
+        const overlapY = Math.max(
+          0,
+          Math.min(region.rect.y + region.rect.height, existing.rect.y + existing.rect.height) -
+            Math.max(region.rect.y, existing.rect.y),
+        );
+        const overlapArea = overlapX * overlapY;
+        const minAreaCompare = Math.min(region.area, existing.area);
+
+        if (overlapArea / minAreaCompare > 0.3) {
+          // 30% overlap threshold
+          isOverlap = true;
+          break;
+        }
+      }
+
+      if (!isOverlap) {
+        filteredRegions.push(region);
+      }
+    }
+    return filteredRegions;
+  }
+
   async analyzeLayout(imageBuffer: Buffer, fileName: string): Promise<LayoutAnalysisResult> {
     // 1. Normalize the page using the existing preprocessor first
     const normalizedPage = await this.preprocessor.preprocess(imageBuffer, fileName);
@@ -114,71 +177,22 @@ export class IdLayoutAnalysisService {
       // Find Contours
       const contours = new cvModule.MatVector();
       const hierarchy = new cvModule.Mat();
-      cvModule.findContours(edges, contours, hierarchy, cvModule.RETR_EXTERNAL, cvModule.CHAIN_APPROX_SIMPLE);
+      cvModule.findContours(
+        edges,
+        contours,
+        hierarchy,
+        cvModule.RETR_EXTERNAL,
+        cvModule.CHAIN_APPROX_SIMPLE,
+      );
 
-      const regions: any[] = [];
       const imageArea = info.width * info.height;
-
-      for (let i = 0; i < contours.size(); ++i) {
-        const contour = contours.get(i);
-        const area = cvModule.contourArea(contour);
-
-        // Filter out small noise (must be at least 5% of the page)
-        const minArea = imageArea * 0.05;
-        if (area < minArea) continue;
-
-        const rect = cvModule.boundingRect(contour);
-        // ID card aspect ratio is typically ~1.58
-        const aspectRatio = Math.max(rect.width / rect.height, rect.height / rect.width);
-        if (aspectRatio < 1.2 || aspectRatio > 2.2) continue;
-
-        // Calculate rectangularity (area of contour / area of bounding box)
-        const rectangularity = area / (rect.width * rect.height);
-        if (rectangularity < 0.7) continue;
-
-        // AWS Textract minimum dimensions are 50x50 pixels
-        if (rect.width < 50 || rect.height < 50) continue;
-
-        regions.push({
-          rect,
-          area,
-          aspectRatio,
-          rectangularity,
-        });
-      }
+      const regions = this.filterValidRegions(cvModule, contours, imageArea);
 
       // Sort by area descending
       regions.sort((a, b) => b.area - a.area);
 
       // Reject overlapping/near-duplicate regions
-      const filteredRegions: any[] = [];
-      for (const region of regions) {
-        let isOverlap = false;
-        for (const existing of filteredRegions) {
-          const overlapX = Math.max(
-            0,
-            Math.min(region.rect.x + region.rect.width, existing.rect.x + existing.rect.width) -
-              Math.max(region.rect.x, existing.rect.x),
-          );
-          const overlapY = Math.max(
-            0,
-            Math.min(region.rect.y + region.rect.height, existing.rect.y + existing.rect.height) -
-              Math.max(region.rect.y, existing.rect.y),
-          );
-          const overlapArea = overlapX * overlapY;
-          const minAreaCompare = Math.min(region.area, existing.area);
-
-          if (overlapArea / minAreaCompare > 0.3) {
-            // 30% overlap threshold
-            isOverlap = true;
-            break;
-          }
-        }
-
-        if (!isOverlap) {
-          filteredRegions.push(region);
-        }
-      }
+      const filteredRegions = this.removeOverlappingRegions(regions);
 
       // Clean up OpenCV mats
       mat.delete();

@@ -10,20 +10,20 @@ import {
 import {
   ClassificationContext,
   ClassificationResult,
+  FieldExtractionRequest,
   FieldExtractionResult,
   IBedrockService,
   MultiPageGroupResult,
   RequirementCandidate,
-  FieldExtractionRequest,
 } from './bedrock.service.abstract.js';
 
 export type {
   ClassificationContext,
   ClassificationResult,
+  FieldExtractionRequest,
   FieldExtractionResult,
   MultiPageGroupResult,
   RequirementCandidate,
-  FieldExtractionRequest,
 };
 
 export type BedrockModelFamily = 'nova' | 'claude';
@@ -308,19 +308,13 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
 
     return lines.join('\n') + '\n';
   }
-  // SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 19 to the 15 allowed. [+11 locations]sonarqube(typescript:S3776)
-  private matchCandidateName(
-    returnedName: string,
+  private findExactMatch(
+    lower: string,
     candidates: { name: string; guideline?: string }[],
-  ): string {
-    const clean = returnedName.trim();
-    const lower = clean.toLowerCase();
-
-    // 1. Exact match
+  ): string | null {
     const exact = candidates.find((c) => c.name.toLowerCase() === lower);
     if (exact) return exact.name;
 
-    // 2. Slash-separated component match
     for (const c of candidates) {
       if (c.name.includes('/')) {
         const parts = c.name.split('/').map((p) => p.trim().toLowerCase());
@@ -329,6 +323,37 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
         }
       }
     }
+    return null;
+  }
+
+  private findTokenOverlapMatch(
+    clean: string,
+    candidates: { name: string; guideline?: string }[],
+  ): string | null {
+    const returnedTokens = tokenizeText(clean);
+    if (returnedTokens.size === 0) return null;
+
+    let bestCandidate: { name: string; score: number } | null = null;
+    for (const c of candidates) {
+      const candidateTokens = tokenizeText(c.name);
+      const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
+      if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
+        bestCandidate = { name: c.name, score };
+      }
+    }
+    return bestCandidate ? bestCandidate.name : null;
+  }
+
+  private matchCandidateName(
+    returnedName: string,
+    candidates: { name: string; guideline?: string }[],
+  ): string {
+    const clean = returnedName.trim();
+    const lower = clean.toLowerCase();
+
+    // 1 & 2. Exact match & Slash-separated component match
+    const exactOrPartial = this.findExactMatch(lower, candidates);
+    if (exactOrPartial) return exactOrPartial;
 
     // 3. Philippine Document Alias / Acronym match
     for (const c of candidates) {
@@ -338,20 +363,8 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     }
 
     // 4. Word Token Overlap Scoring (handles safe word reordering)
-    const returnedTokens = tokenizeText(clean);
-    if (returnedTokens.size > 0) {
-      let bestCandidate: { name: string; score: number } | null = null;
-      for (const c of candidates) {
-        const candidateTokens = tokenizeText(c.name);
-        const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
-        if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
-          bestCandidate = { name: c.name, score };
-        }
-      }
-      if (bestCandidate) {
-        return bestCandidate.name;
-      }
-    }
+    const tokenMatch = this.findTokenOverlapMatch(clean, candidates);
+    if (tokenMatch) return tokenMatch;
 
     return clean;
   }
@@ -476,7 +489,46 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
  * Handles markdown code fences, balanced brace/bracket tracking (avoiding
  * greedy regex trapping of trailing commentary/braces), and trailing comma cleanup.
  */
-// SONARQUBE ISSUE: Refactor this function to reduce its Cognitive Complexity from 28 to the 15 allowed. [+20 locations]sonarqube(typescript:S3776)
+
+function updateJsonBoundsState(
+  char: string,
+  state: { depth: number; inString: boolean; isEscaped: boolean },
+  openChar: string,
+  closeChar: string,
+) {
+  if (state.inString) {
+    if (state.isEscaped) {
+      state.isEscaped = false;
+    } else if (char === '\\') {
+      state.isEscaped = true;
+    } else if (char === '"') {
+      state.inString = false;
+    }
+  } else if (char === '"') {
+    state.inString = true;
+  } else if (char === openChar) {
+    state.depth++;
+  } else if (char === closeChar) {
+    state.depth--;
+  }
+}
+
+function findJsonBounds(cleaned: string, startIndex: number, isObject: boolean): number {
+  const openChar = isObject ? '{' : '[';
+  const closeChar = isObject ? '}' : ']';
+  const state = { depth: 0, inString: false, isEscaped: false };
+
+  for (let i = startIndex; i < cleaned.length; i++) {
+    const char = cleaned[i];
+    updateJsonBoundsState(char, state, openChar, closeChar);
+
+    if (!state.inString && char === closeChar && state.depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 export function extractJsonFromText(text: string): any {
   if (!text?.trim()) {
     throw new Error('Empty text received from LLM');
@@ -508,39 +560,10 @@ export function extractJsonFromText(text: string): any {
   }
 
   // 3. Scan forward with brace/bracket counting, skipping string literals and escape sequences
-  const openChar = isObject ? '{' : '[';
-  const closeChar = isObject ? '}' : ']';
-  let depth = 0;
-  let inString = false;
-  let isEscaped = false;
-  let endIndex = -1;
-
-  for (let i = startIndex; i < cleaned.length; i++) {
-    const char = cleaned[i];
-
-    if (inString) {
-      if (isEscaped) {
-        isEscaped = false;
-      } else if (char === '\\') {
-        isEscaped = true;
-      } else if (char === '"') {
-        inString = false;
-      }
-    } else if (char === '"') {
-      inString = true;
-    } else if (char === openChar) {
-      depth++;
-    } else if (char === closeChar) {
-      depth--;
-      if (depth === 0) {
-        endIndex = i;
-        break;
-      }
-    }
-  }
+  const endIndex = findJsonBounds(cleaned, startIndex, isObject);
 
   const jsonCandidate =
-    endIndex !== -1 ? cleaned.substring(startIndex, endIndex + 1) : cleaned.substring(startIndex);
+    endIndex === -1 ? cleaned.substring(startIndex) : cleaned.substring(startIndex, endIndex + 1);
 
   // 4. Try parsing extracted balanced slice
   try {
