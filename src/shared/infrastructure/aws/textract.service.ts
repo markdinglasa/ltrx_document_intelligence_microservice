@@ -49,19 +49,28 @@ export class TextractService extends ITextractService {
       'landtrax';
   }
 
-  private async withRetry<T>(operation: () => Promise<T>, maxRetries = 5, baseDelayMs = 1000): Promise<T> {
+  private async withRetry<T>(
+    operation: () => Promise<T>,
+    maxRetries = 5,
+    baseDelayMs = 1000,
+  ): Promise<T> {
     let attempt = 0;
     while (true) {
       try {
         return await operation();
       } catch (error: any) {
         attempt++;
-        const isThrottling = error.name === 'ProvisionedThroughputExceededException' || error.__type === 'ProvisionedThroughputExceededException';
+        const isThrottling =
+          error.name === 'ProvisionedThroughputExceededException' ||
+          error.__type === 'ProvisionedThroughputExceededException';
         if (attempt > maxRetries || !isThrottling) {
           throw error;
         }
+        // SONARQUBE ISSUE: Make sure that using this pseudorandom number generator is safe here.sonarqube(typescript:S2245)
         const delay = baseDelayMs * Math.pow(2, attempt - 1) + Math.random() * 100; // Add jitter
-        this.logger.warn(`Provisioned rate exceeded. Retrying attempt ${attempt}/${maxRetries} in ${Math.round(delay)}ms`);
+        this.logger.warn(
+          `Provisioned rate exceeded. Retrying attempt ${attempt}/${maxRetries} in ${Math.round(delay)}ms`,
+        );
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
@@ -237,8 +246,8 @@ export class TextractService extends ITextractService {
    */
   private async _waitForTextDetection(
     jobId: string,
-    maxAttempts = 60,
-    intervalMs = 2000,
+    maxAttempts = 150,
+    intervalMs = 4000,
   ): Promise<void> {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const command = new GetDocumentTextDetectionCommand({ JobId: jobId });
