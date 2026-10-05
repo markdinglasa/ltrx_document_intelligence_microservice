@@ -23,6 +23,7 @@ import TransactionServiceEntity from '../../../shared/infrastructure/database/en
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { IPdfMergeService } from '../../../shared/utils/pdf-merge.service.abstract.js';
+import { describeQueueWait, timeStage } from '../../../shared/utils/stage-timer.util.js';
 import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { OcrPipelineService } from '../../ocr/services/ocr-pipeline.service.js';
@@ -101,11 +102,15 @@ export class BatchUploadProcessor extends WorkerHost {
       if (txService?.serviceId) resolvedServiceId = txService.serviceId;
     }
 
+    const tag = `batch parent=${job.data.documentId || '-'} files=${jobFiles.length}`;
+    this.logger.log(`${describeQueueWait(job)} ${tag}`);
+
     try {
       // 1. Download, Convert & Extract Text across all files
-      const { sourceBuffers, globalPageTexts, pageMapping } = await this.downloadAndExtractText(
-        job,
-        jobFiles,
+      const { sourceBuffers, globalPageTexts, pageMapping } = await timeStage(
+        this.logger,
+        `${tag} stage=downloadAndExtractText`,
+        () => this.downloadAndExtractText(job, jobFiles),
       );
 
       // 2. Classify global pages
@@ -113,25 +118,35 @@ export class BatchUploadProcessor extends WorkerHost {
         where: { id: transactionId, deletedDate: IsNull() },
         relations: ['user'],
       });
-      const splitGroups = await this.groupAndValidatePages({
-        globalPageTexts,
-        sourceBuffers,
-        serviceId: resolvedServiceId,
-        transaction,
-        jobFiles,
-        parentDocumentId: job.data.documentId,
-        jobRequirementId: job.data.requirementId,
-        transactionServiceId: job.data.transactionServiceId,
-      });
+      const splitGroups = await timeStage(
+        this.logger,
+        `${tag} stage=classifyMultiPage pages=${globalPageTexts.length}`,
+        () =>
+          this.groupAndValidatePages({
+            globalPageTexts,
+            sourceBuffers,
+            serviceId: resolvedServiceId,
+            transaction,
+            jobFiles,
+            parentDocumentId: job.data.documentId,
+            jobRequirementId: job.data.requirementId,
+            transactionServiceId: job.data.transactionServiceId,
+          }),
+      );
 
       // 3. Stitch and save groups
-      const createdDocuments = await this.stitchAndSaveGroups(
-        splitGroups,
-        sourceBuffers,
-        pageMapping,
-        job,
-        resolvedServiceId,
-        transaction,
+      const createdDocuments = await timeStage(
+        this.logger,
+        `${tag} stage=stitchAndSaveGroups groups=${splitGroups.length}`,
+        () =>
+          this.stitchAndSaveGroups(
+            splitGroups,
+            sourceBuffers,
+            pageMapping,
+            job,
+            resolvedServiceId,
+            transaction,
+          ),
       );
 
       try {
@@ -263,8 +278,15 @@ export class BatchUploadProcessor extends WorkerHost {
     job: Job<BatchUploadJobData>,
     file: { s3Key: string; fileName: string; fileType: string },
   ): Promise<{ fileBuffer: Buffer; localPages: [number, string][] }> {
-    const { rawFileBuffer, fileBuffer } = await this.validateAndConvertBatchFile(job, file);
-    const ocrResult = await this.performBatchFileOcr(job, file, rawFileBuffer, fileBuffer);
+    const tag = `batch parent=${job.data.documentId || '-'} file=${file.fileName}`;
+    const { rawFileBuffer, fileBuffer } = await timeStage(
+      this.logger,
+      `${tag} stage=downloadAndConvert`,
+      () => this.validateAndConvertBatchFile(job, file),
+    );
+    const ocrResult = await timeStage(this.logger, `${tag} stage=ocrPipeline`, () =>
+      this.performBatchFileOcr(job, file, rawFileBuffer, fileBuffer),
+    );
     const localPages = this.extractLocalPageTexts(ocrResult);
     return { fileBuffer, localPages };
   }
@@ -739,14 +761,19 @@ export class BatchUploadProcessor extends WorkerHost {
     return await Promise.all(
       groups.map((element) =>
         limit(() =>
-          this.stitchAndSaveSingleGroup(
-            element,
-            sourceBuffers,
-            pageMapping,
-            job,
-            serviceId,
-            transaction,
-            applicantName,
+          timeStage(
+            this.logger,
+            `batch parent=${job.data.documentId || '-'} stage=stitchGroup label="${element.label}" pages=${element.pages?.length ?? 0}`,
+            () =>
+              this.stitchAndSaveSingleGroup(
+                element,
+                sourceBuffers,
+                pageMapping,
+                job,
+                serviceId,
+                transaction,
+                applicantName,
+              ),
           ),
         ),
       ),

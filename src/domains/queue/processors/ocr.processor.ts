@@ -35,6 +35,7 @@ import TransactionServiceEntity from '../../../shared/infrastructure/database/en
 import TransactionEntity from '../../../shared/infrastructure/database/entities/transaction.entity.js';
 import { generateFileNameFromFormat } from '../../../shared/utils/file-name-generator.js';
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
+import { describeQueueWait, timeStage } from '../../../shared/utils/stage-timer.util.js';
 import { ClassificationAuditService } from '../../classification/services/classification-audit.service.js';
 import { ClassificationService } from '../../classification/services/classification.service.js';
 import { ExtractionService } from '../../extraction/services/extraction.service.js';
@@ -298,10 +299,14 @@ export class OcrProcessor extends WorkerHost {
     let classificationReviewReason: string | undefined;
     let classificationReviewRequirementName: string | undefined;
 
-    if (activeRequirementId && !context.isClassificationEnabled) {
+    if (activeRequirementId && (!context.isClassificationEnabled || job.data.isReplacement)) {
+      const reason = job.data.isReplacement
+        ? 'Manual mapping replacement job.'
+        : 'Classification disabled for this requirement.';
+
       await this.documentRepo.update(documentId, {
         classificationReviewStatus: 'PINNED',
-        classificationReviewReason: 'Classification disabled for this requirement.',
+        classificationReviewReason: reason,
       });
 
       await this.classificationAuditService.logClassification({
@@ -321,7 +326,7 @@ export class OcrProcessor extends WorkerHost {
     }
 
     if (
-      (!activeRequirementId || context.isClassificationEnabled) &&
+      (!activeRequirementId || (context.isClassificationEnabled && !job.data.isReplacement)) &&
       context.resolvedServiceId &&
       isValidGuid(context.resolvedServiceId)
     ) {
@@ -606,6 +611,7 @@ export class OcrProcessor extends WorkerHost {
       ocrConfidence: Number(ocrResult.confidence.toFixed(2)),
       contentHash: this.requirementDocumentGuardService.hashContent(fileBuffer),
       ocrProcessFailedReason: null,
+      notes: null,
       ocrProcessedDate: new Date(),
     });
 
@@ -792,75 +798,90 @@ export class OcrProcessor extends WorkerHost {
   }
 
   async process(job: Job<OcrJobData>): Promise<OcrProcessResponse> {
-    const context = await this.resolveServiceAndRequirementContext(job.data);
+    const tag = `ocr doc=${job.data.documentId} parent=${job.data.parentDocumentId || '-'}`;
+    this.logger.log(`${describeQueueWait(job)} ${tag}`);
+    const context = await timeStage(this.logger, `${tag} stage=context`, () =>
+      this.resolveServiceAndRequirementContext(job.data),
+    );
     this.logger.log(
       `Starting OCR processing for documentId=${job.data.documentId}, file=${job.data.fileName}`,
     );
 
     try {
-      const fileRes = await this.downloadAndValidateFile(job, context);
-      if (!fileRes.isReadable || !fileRes.fileBuffer) {
-        return {
-          success: false,
-          status: OCRStatus.NOT_READABLE,
-          failureReason: fileRes.failureReason,
-        };
-      }
+      return await timeStage(this.logger, `${tag} stage=total`, () =>
+        this.runOcrStages(job, context, tag),
+      );
+    } catch (error: unknown) {
+      await this.handleProcessError(error, job, context);
+      throw error;
+    } finally {
+      await timeStage(this.logger, `${tag} stage=parentCompletion`, () =>
+        this.finalizeParentCompletion(job),
+      );
+    }
+  }
 
-      const ocrRes = await this.executeOcrPipeline(fileRes.fileBuffer, job, context);
-      if (!ocrRes.success || !ocrRes.ocrResult) {
-        return {
-          success: false,
-          status: OCRStatus.NOT_READABLE,
-          failureReason: ocrRes.failureReason,
-        };
-      }
+  private async runOcrStages(
+    job: Job<OcrJobData>,
+    context: OcrProcessingContext,
+    tag: string,
+  ): Promise<OcrProcessResponse> {
+    const fileRes = await timeStage(this.logger, `${tag} stage=download`, () =>
+      this.downloadAndValidateFile(job, context),
+    );
+    if (!fileRes.isReadable || !fileRes.fileBuffer) {
+      return {
+        success: false,
+        status: OCRStatus.NOT_READABLE,
+        failureReason: fileRes.failureReason,
+      };
+    }
+    const fileBuffer = fileRes.fileBuffer;
 
-      const classificationState = await this.performDocumentClassification(
+    const ocrRes = await timeStage(this.logger, `${tag} stage=ocrPipeline`, () =>
+      this.executeOcrPipeline(fileBuffer, job, context),
+    );
+    if (!ocrRes.success || !ocrRes.ocrResult) {
+      return {
+        success: false,
+        status: OCRStatus.NOT_READABLE,
+        failureReason: ocrRes.failureReason,
+      };
+    }
+
+    const classificationState = await timeStage(this.logger, `${tag} stage=classification`, () =>
+      this.performDocumentClassification(
         ocrRes.ocrResult,
         Boolean(ocrRes.preprocessingApplied),
         job,
         context,
-      );
+      ),
+    );
 
-      if (!classificationState.activeRequirementId) {
-        return await this.handleUnclassifiedDocument(
-          ocrRes.ocrResult,
-          Boolean(ocrRes.preprocessingApplied),
-          classificationState,
-          job,
-          context,
-        );
-      }
-
-      const guardRes = await this.validateAssignmentGuard(
-        fileRes.fileBuffer,
+    if (!classificationState.activeRequirementId) {
+      return await this.handleUnclassifiedDocument(
         ocrRes.ocrResult,
+        Boolean(ocrRes.preprocessingApplied),
         classificationState,
         job,
         context,
       );
-      if (!guardRes.allowed) {
-        return {
-          success: false,
-          status: OCRStatus.PROCESSING_FAILED,
-          failureReason: guardRes.failureReason,
-        };
-      }
-
-      return await this.finalizeOcrSuccess(
-        fileRes.fileBuffer,
-        ocrRes.ocrResult,
-        classificationState,
-        job,
-        context,
-      );
-    } catch (error: any) {
-      await this.handleProcessError(error, job, context);
-      throw error;
-    } finally {
-      await this.finalizeParentCompletion(job);
     }
+
+    const guardRes = await timeStage(this.logger, `${tag} stage=assignmentGuard`, () =>
+      this.validateAssignmentGuard(fileBuffer, ocrRes.ocrResult, classificationState, job, context),
+    );
+    if (!guardRes.allowed) {
+      return {
+        success: false,
+        status: OCRStatus.PROCESSING_FAILED,
+        failureReason: guardRes.failureReason,
+      };
+    }
+
+    return await timeStage(this.logger, `${tag} stage=extractAndFinalize`, () =>
+      this.finalizeOcrSuccess(fileBuffer, ocrRes.ocrResult, classificationState, job, context),
+    );
   }
 
   private async resolveDynamicFileName(
@@ -974,20 +995,18 @@ export class OcrProcessor extends WorkerHost {
     finalFileName: string;
   }> {
     let extractedFields: { field: string; value: string | null; confidence: number }[] = [];
+    const tag = `ocr doc=${documentId}`;
     if (activeRequirementId && isValidGuid(activeRequirementId)) {
-      extractedFields = await this.extractionService.extractFields(
-        ocrText,
-        activeRequirementId,
-        resolvedServiceId,
+      extractedFields = await timeStage(this.logger, `${tag} stage=extractFields(bedrock)`, () =>
+        this.extractionService.extractFields(ocrText, activeRequirementId, resolvedServiceId),
       );
-      await this.extractionService.saveExtractedFields(documentId, extractedFields);
+      await timeStage(this.logger, `${tag} stage=saveExtractedFields`, () =>
+        this.extractionService.saveExtractedFields(documentId, extractedFields),
+      );
     }
 
-    const finalFileName = await this.resolveDynamicFileName(
-      fileName,
-      activeRequirementId,
-      extractedFields,
-      transactionId,
+    const finalFileName = await timeStage(this.logger, `${tag} stage=resolveFileName`, () =>
+      this.resolveDynamicFileName(fileName, activeRequirementId, extractedFields, transactionId),
     );
 
     return { extractedFields, finalFileName };

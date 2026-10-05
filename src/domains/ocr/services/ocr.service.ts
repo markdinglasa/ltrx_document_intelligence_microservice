@@ -254,6 +254,7 @@ export class OcrService extends IOcrService {
     await this.ocrProcessingQueue.add(`ocr-job-${dto.documentId}`, {
       documentId: dto.documentId,
       transactionId: dto.transactionId,
+      transactionServiceId: dto.transactionServiceId,
       serviceId: dto.serviceId,
       userId: dto.userId,
       s3Key: dto.s3Key,
@@ -261,6 +262,7 @@ export class OcrService extends IOcrService {
       fileSize: dto.fileSize,
       fileType: dto.fileType,
       requirementId: dto.requirementId,
+      parentDocumentId: dto.parentDocumentId,
       isReplacement: true,
     });
 

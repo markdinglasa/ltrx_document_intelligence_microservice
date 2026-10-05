@@ -12,6 +12,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 import { randomInt } from 'node:crypto';
+import { timeStage, TIMING_LOG_PREFIX } from '../../utils/stage-timer.util.js';
 import { normalizeS3Key } from './s3.service.js';
 import { getPermanentTextractFailureReason } from './textract-error.util.js';
 import { ExtractedBlock, ExtractionResult, ITextractService } from './textract.service.abstract.js';
@@ -115,17 +116,23 @@ export class TextractService extends ITextractService {
         },
       });
 
-      const startResponse = await this.textractClient.send(startCommand);
+      const startResponse = await timeStage(this.logger, `textract key=${cleanKey} stage=start`, () =>
+        this.textractClient.send(startCommand),
+      );
       jobId = startResponse.JobId;
 
       if (!jobId) {
         throw new Error('No JobId returned from StartDocumentTextDetection');
       }
 
-      await this._waitForTextDetection(jobId);
+      const startedJobId = jobId;
+      await timeStage(this.logger, `textract job=${startedJobId} stage=waitForCompletion`, () =>
+        this._waitForTextDetection(startedJobId),
+      );
 
       const allBlocks: Block[] = [];
       let nextToken: string | undefined;
+      const fetchStartedAt = Date.now();
 
       do {
         const getCommand = new GetDocumentTextDetectionCommand({
@@ -139,6 +146,9 @@ export class TextractService extends ITextractService {
         }
         nextToken = getResponse.NextToken;
       } while (nextToken);
+      this.logger.log(
+        `${TIMING_LOG_PREFIX} textract job=${jobId} stage=fetchResults blocks=${allBlocks.length} ok in ${Date.now() - fetchStartedAt}ms`,
+      );
 
       return this._mapBlocksToExtractionResult(allBlocks);
     } catch (error) {
@@ -249,11 +259,15 @@ export class TextractService extends ITextractService {
     maxAttempts = 150,
     intervalMs = 4000,
   ): Promise<void> {
+    const startedAt = Date.now();
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const command = new GetDocumentTextDetectionCommand({ JobId: jobId });
       const response = await this.textractClient.send(command);
 
       const status = response.JobStatus;
+      this.logger.log(
+        `${TIMING_LOG_PREFIX} textract job=${jobId} poll=${attempt + 1}/${maxAttempts} status=${status} elapsed=${Date.now() - startedAt}ms`,
+      );
       if (status === 'SUCCEEDED') {
         return;
       }

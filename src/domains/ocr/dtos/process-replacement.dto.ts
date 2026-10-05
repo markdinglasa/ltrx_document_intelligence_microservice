@@ -35,4 +35,12 @@ export class ProcessReplacementDto {
   @IsString()
   @IsNotEmpty()
   fileType!: string;
+
+  @IsString()
+  @IsOptional()
+  transactionServiceId?: string | null;
+
+  @IsString()
+  @IsOptional()
+  parentDocumentId?: string | null;
 }

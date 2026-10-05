@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import pLimit from 'p-limit';
 import { TextractService } from '../../../shared/infrastructure/aws/textract.service.js';
+import { timeStage } from '../../../shared/utils/stage-timer.util.js';
 import { DocumentImagePreprocessorService } from './document-image-preprocessor.service.js';
 import { IdLayoutAnalysisService } from './id-layout-analysis.service.js';
 
@@ -25,7 +26,11 @@ export class OcrPipelineService {
     let pages: Buffer[] = [];
 
     if (isPdf) {
-      const pdfHandling = await this.handlePdfPages(fileBuffer, s3Key);
+      const pdfHandling = await timeStage(
+        this.logger,
+        `pipeline file=${fileName} stage=handlePdfPages bytes=${fileBuffer.length}`,
+        () => this.handlePdfPages(fileBuffer, s3Key),
+      );
       if (pdfHandling.isFallback) {
         return pdfHandling.fallbackResult;
       }
@@ -36,7 +41,15 @@ export class OcrPipelineService {
 
     const limitPages = pLimit(5);
     const pageResults = await Promise.all(
-      pages.map((page, index) => limitPages(() => this.processPage(page, index, fileName, isPdf))),
+      pages.map((page, index) =>
+        limitPages(() =>
+          timeStage(
+            this.logger,
+            `pipeline file=${fileName} stage=processPage page=${index + 1}/${pages.length}`,
+            () => this.processPage(page, index, fileName, isPdf),
+          ),
+        ),
+      ),
     );
 
     // Merge all pages
