@@ -40,6 +40,7 @@ export enum OCRFailureReason {
   ENCRYPTED_FILE = 'Encrypted File',
   UNSUPPORTED_CONTENT = 'Unsupported Readable Content',
   TEXT_EXTRACTION_FAILED = 'OCR Service Unable to Extract Text',
+  PAGE_LIMIT_EXCEEDED = 'Document Page Limit Exceeded',
 }
 
 /** Stable reason codes returned by the OCR status API. */
@@ -52,6 +53,7 @@ export enum OCRReasonCode {
   UNREADABLE_SCAN = 'UNREADABLE_SCAN',
   TEXT_EXTRACTION_FAILED = 'TEXT_EXTRACTION_FAILED',
   OCR_SERVICE_UNAVAILABLE = 'OCR_SERVICE_UNAVAILABLE',
+  PAGE_LIMIT_EXCEEDED = 'PAGE_LIMIT_EXCEEDED',
 }
 
 /** The module name used in Audit Trail entries. */

@@ -171,10 +171,12 @@ export class BatchUploadProcessor extends WorkerHost {
         `Error processing batch upload for transactionId=${transactionId}: ${error.message}`,
         error.stack,
       );
+      const isPageLimit = error.message?.includes('DOCUMENT_PAGE_LIMIT_EXCEEDED');
       const isNonRecoverable =
         Boolean(getPermanentTextractFailureReason(error)) ||
         error.message?.includes('unreadable') ||
-        error.message?.includes("reading 'node'");
+        error.message?.includes("reading 'node'") ||
+        isPageLimit;
       await this.handleProcessingError(error, job);
       if (isNonRecoverable) {
         return { success: false, reason: error.message };
@@ -781,8 +783,9 @@ export class BatchUploadProcessor extends WorkerHost {
   }
 
   private async handleProcessingError(error: any, job: Job<BatchUploadJobData>) {
+    const isPageLimit = error.message?.includes('DOCUMENT_PAGE_LIMIT_EXCEEDED');
     const isNonRecoverable =
-      Boolean(getPermanentTextractFailureReason(error)) || error.message?.includes('unreadable');
+      Boolean(getPermanentTextractFailureReason(error)) || error.message?.includes('unreadable') || isPageLimit;
     const maxAttempts = Number(job.opts?.attempts || 1);
     const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts || isNonRecoverable;
 
@@ -791,10 +794,10 @@ export class BatchUploadProcessor extends WorkerHost {
         await this.documentRepo.update(job.data.documentId, {
           ocrProcessed: isFinalAttempt,
           ocrProcessFailedReason: isFinalAttempt
-            ? `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message || 'Batch splitting failed'}`
+            ? (isPageLimit ? OCRFailureReason.PAGE_LIMIT_EXCEEDED : `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message || 'Batch splitting failed'}`)
             : null,
           notes: isFinalAttempt
-            ? 'OCR - Processing Failed'
+            ? (isPageLimit ? 'OCR - Needs Replacement' : 'OCR - Processing Failed')
             : `OCR - Retrying (${(job.attemptsMade || 0) + 1}/${maxAttempts})`,
           ...(isFinalAttempt ? { ocrProcessedDate: new Date() } : {}),
         });

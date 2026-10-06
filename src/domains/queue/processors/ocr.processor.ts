@@ -688,12 +688,13 @@ export class OcrProcessor extends WorkerHost {
     );
 
     const maxAttempts = Number(job.opts?.attempts || 1);
-    const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts;
+    const isPageLimit = error.message?.includes('DOCUMENT_PAGE_LIMIT_EXCEEDED');
+    const isFinalAttempt = (job.attemptsMade || 0) + 1 >= maxAttempts || isPageLimit;
     if (isFinalAttempt) {
       await this.documentRepo.update(documentId, {
         ocrProcessed: true,
-        ocrProcessFailedReason: `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message}`,
-        notes: 'OCR - Processing Failed',
+        ocrProcessFailedReason: isPageLimit ? OCRFailureReason.PAGE_LIMIT_EXCEEDED : `${OCR_PROCESSING_FAILURE_PREFIX} ${error.message}`,
+        notes: isPageLimit ? 'OCR - Needs Replacement' : 'OCR - Processing Failed',
         ocrProcessedDate: new Date(),
       });
     } else {

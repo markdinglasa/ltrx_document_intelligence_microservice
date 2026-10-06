@@ -52,6 +52,13 @@ const permanentFailures: Record<string, OcrFailureMetadata> = {
     canReplace: true,
     canRetry: false,
   },
+  [OCRFailureReason.PAGE_LIMIT_EXCEEDED]: {
+    reasonCode: OCRReasonCode.PAGE_LIMIT_EXCEEDED,
+    message:
+      'This document exceeds the maximum limit of 3000 pages. Please split the document and upload smaller parts.',
+    canReplace: true,
+    canRetry: false,
+  },
 };
 
 export function getOcrFailureMetadata(reason: string | null | undefined): OcrFailureMetadata {
@@ -60,6 +67,7 @@ export function getOcrFailureMetadata(reason: string | null | undefined): OcrFai
     corrupted: OCRFailureReason.CORRUPTED_FILE,
     encrypted: OCRFailureReason.ENCRYPTED_FILE,
     unreadable: OCRFailureReason.UNREADABLE_SCAN,
+    page_limit: OCRFailureReason.PAGE_LIMIT_EXCEEDED,
   };
   const reasonKey = aliases[(reason || '').toLowerCase()] || reason || '';
   const normalizedReason = Object.keys(permanentFailures).find(
