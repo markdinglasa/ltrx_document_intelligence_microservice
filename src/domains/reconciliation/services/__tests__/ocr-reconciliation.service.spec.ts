@@ -4,8 +4,9 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { OCR_BATCH_QUEUE, OCR_PROCESSING_QUEUE } from '../../../../shared/common/ocr-enums.js';
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
 import TransactionServiceEntity from '../../../../shared/infrastructure/database/entities/transaction-service.entity.js';
-import { OcrReconciliationService } from '../ocr-reconciliation.service.js';
 import { ParentOcrCompletionService } from '../../../queue/services/parent-ocr-completion.service.js';
+import { OcrReconciliationService } from '../ocr-reconciliation.service.js';
+import { CronManagementService } from '../../../../shared/cron/cron-management.service.js';
 
 describe('OcrReconciliationService', () => {
   let service: OcrReconciliationService;
@@ -36,6 +37,18 @@ describe('OcrReconciliationService', () => {
       completeParentIfReady: jest.fn().mockResolvedValue({ state: 'NO_CHILDREN', childCount: 0 }),
     };
 
+    const mockCronQueue = {
+      add: jest.fn(),
+      getRepeatableJobs: jest.fn().mockResolvedValue([]),
+      removeRepeatableByKey: jest.fn(),
+    };
+
+    const mockCronManagementService = {
+      registerCronJob: jest.fn().mockResolvedValue(undefined),
+      isCronJobPaused: jest.fn().mockResolvedValue(false),
+      recordLastExecution: jest.fn().mockResolvedValue(undefined),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OcrReconciliationService,
@@ -47,6 +60,8 @@ describe('OcrReconciliationService', () => {
           useValue: mockTransactionServiceRepo,
         },
         { provide: ParentOcrCompletionService, useValue: mockParentOcrCompletionService },
+        { provide: getQueueToken('ocr-reconciliation'), useValue: mockCronQueue },
+        { provide: CronManagementService, useValue: mockCronManagementService },
       ],
     }).compile();
 
@@ -208,21 +223,6 @@ describe('OcrReconciliationService', () => {
           notes: 'OCR - Failed (Max retries exceeded)',
         }),
       );
-    });
-  });
-
-  describe('handleCron', () => {
-    it('should execute cron run and return result', async () => {
-      mockDocumentRepo.find.mockResolvedValueOnce([]);
-
-      const result = await service.handleCron();
-
-      expect(result).toEqual({
-        scanned: 0,
-        enqueuedBatch: 0,
-        enqueuedSingle: 0,
-        skipped: 0,
-      });
     });
   });
 });

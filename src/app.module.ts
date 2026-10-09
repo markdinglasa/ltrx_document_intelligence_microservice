@@ -1,4 +1,5 @@
 // @ts-ignore
+import { CronModule } from './shared/cron/cron.module.js';
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -15,6 +16,7 @@ import { ReconciliationModule } from './domains/reconciliation/reconciliation.mo
 
 @Module({
   imports: [
+    CronModule,
     ConfigModule.forRoot({
       envFilePath: ['.env'],
       isGlobal: true,

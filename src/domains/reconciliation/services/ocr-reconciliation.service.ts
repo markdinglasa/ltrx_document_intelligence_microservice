@@ -1,11 +1,10 @@
-// @ts-ignore
-import { InjectQueue } from '@nestjs/bullmq';
-import { Injectable, Logger } from '@nestjs/common';
-import { Cron } from '@nestjs/schedule';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
+import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Queue } from 'bullmq';
+import { Job, Queue } from 'bullmq';
 import { IsNull, LessThan, Repository } from 'typeorm';
 import { OCR_BATCH_QUEUE, OCR_PROCESSING_QUEUE } from '../../../shared/common/ocr-enums.js';
+import { CronManagementService } from '../../../shared/cron/cron-management.service.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
 import TransactionServiceEntity from '../../../shared/infrastructure/database/entities/transaction-service.entity.js';
 import { BatchUploadJobData, OcrJobData } from '../../queue/ocr-queue.constants.js';
@@ -21,8 +20,9 @@ export interface ReconciliationResult {
   skipped: number;
 }
 
+@Processor('ocr-reconciliation')
 @Injectable()
-export class OcrReconciliationService {
+export class OcrReconciliationService extends WorkerHost implements OnApplicationBootstrap {
   private readonly logger = new Logger(OcrReconciliationService.name);
   private isRunning = false;
 
@@ -36,14 +36,27 @@ export class OcrReconciliationService {
     @InjectRepository(TransactionServiceEntity)
     private readonly transactionServiceRepo: Repository<TransactionServiceEntity>,
     private readonly parentOcrCompletionService: ParentOcrCompletionService,
-  ) {}
+    @InjectQueue('ocr-reconciliation') private readonly cronQueue: Queue,
+    private readonly cronManagementService: CronManagementService,
+  ) {
+    super();
+  }
 
-  /**
-   * Fallback cron job running every 15 minutes (or custom interval).
-   * Scans for stuck/pending OCR documents older than 15 minutes and re-enqueues up to 50 items.
-   */
-  @Cron(process.env.OCR_RECONCILIATION_CRON || '*/1 * * * *')
-  async handleCron(): Promise<ReconciliationResult> {
+  async onApplicationBootstrap() {
+    const pattern = process.env.OCR_RECONCILIATION_CRON || '*/1 * * * *';
+    await this.cronManagementService.registerCronJob(this.cronQueue, 'ocr-reconciliation', pattern);
+  }
+
+  async process(job: Job): Promise<ReconciliationResult> {
+    const isPaused = await this.cronManagementService.isCronJobPaused(
+      this.cronQueue,
+      'ocr-reconciliation',
+    );
+    if (isPaused) {
+      this.logger.log('OCR reconciliation cron job is paused. Skipping execution.');
+      return { scanned: 0, enqueuedBatch: 0, enqueuedSingle: 0, skipped: 0 };
+    }
+
     if (this.isRunning) {
       this.logger.warn('Previous OCR reconciliation job is still running. Skipping this cycle.');
       return { scanned: 0, enqueuedBatch: 0, enqueuedSingle: 0, skipped: 0 };
@@ -56,6 +69,7 @@ export class OcrReconciliationService {
       this.logger.log(
         `=== Finished OCR Fallback Reconciliation: Scanned=${result.scanned}, BatchEnqueued=${result.enqueuedBatch}, SingleEnqueued=${result.enqueuedSingle}, Skipped=${result.skipped} ===`,
       );
+      await this.cronManagementService.recordLastExecution(this.cronQueue, 'ocr-reconciliation');
       return result;
     } catch (error: any) {
       this.logger.error(`Error during OCR reconciliation: ${error.message}`, error.stack);

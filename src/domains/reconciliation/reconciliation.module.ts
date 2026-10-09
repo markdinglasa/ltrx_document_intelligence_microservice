@@ -12,7 +12,7 @@ import { OcrReconciliationService } from './services/ocr-reconciliation.service.
   imports: [
     TypeOrmModule.forFeature([DocumentEntity, TransactionServiceEntity]),
     QueueModule,
-    BullModule.registerQueue({ name: OCR_PROCESSING_QUEUE }, { name: OCR_BATCH_QUEUE }),
+    BullModule.registerQueue({ name: OCR_PROCESSING_QUEUE }, { name: OCR_BATCH_QUEUE }, { name: 'ocr-reconciliation' }),
   ],
   providers: [OcrReconciliationService],
   exports: [OcrReconciliationService],
