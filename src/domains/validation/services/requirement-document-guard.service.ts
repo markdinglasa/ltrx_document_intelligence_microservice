@@ -118,22 +118,26 @@ export class RequirementDocumentGuardService {
       return this.duplicateDecision(requirement.name, legacyMatch.id);
     }
 
-    const count = await documentRepository.count({
+    const existingDocs = await documentRepository.find({
       where: {
         ...scope,
         requirementId: request.requirementId,
         deletedDate: IsNull(),
         ...(excludedIds.length > 0 ? { id: Not(In(excludedIds)) } : {}),
       },
+      select: ['id'],
+      order: { createdDate: 'DESC' },
     });
     const maxFiles = requirement.maxFiles ?? 1;
-    if (count >= maxFiles) {
+    if (existingDocs.length >= maxFiles) {
       return {
         allowed: false,
         outcome: 'MAX_FILES_REACHED',
         category: 'OTHER_FILES',
         requirementId: null,
         message: `Requirement '${requirement.name}' has reached its maximum allowed file(s) (${maxFiles}).`,
+        existingDocumentId: maxFiles === 1 ? existingDocs[0].id : undefined,
+        requirementName: requirement.name,
       };
     }
 

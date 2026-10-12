@@ -81,7 +81,7 @@ describe('RequirementDocumentGuardService', () => {
       category: 'OTHER_FILES',
       existingDocumentId: 'existing-1',
     });
-    expect(mockDocumentRepo.count).not.toHaveBeenCalled();
+    expect(mockDocumentRepo.find).not.toHaveBeenCalled();
   });
 
   it('falls back to normalized filename and size for legacy documents', async () => {
@@ -97,7 +97,8 @@ describe('RequirementDocumentGuardService', () => {
   });
 
   it('routes a document to Other Files when maxFiles is reached', async () => {
-    mockDocumentRepo.count.mockResolvedValueOnce(1);
+    mockRequirementRepo.findOne.mockResolvedValueOnce({ id: "req-1", name: "Test", maxFiles: 1 });
+    mockDocumentRepo.find.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: "existing-doc-id" }]);
 
     await expect(service.evaluateAssignment(request)).resolves.toMatchObject({
       allowed: false,
@@ -109,7 +110,8 @@ describe('RequirementDocumentGuardService', () => {
 
   it('allows distinct documents until maxFiles capacity is reached', async () => {
     mockRequirementRepo.findOne.mockResolvedValueOnce({ id: 'req-1', name: 'Title', maxFiles: 2 });
-    mockDocumentRepo.count.mockResolvedValueOnce(1);
+    mockRequirementRepo.findOne.mockResolvedValueOnce({ id: "req-1", name: "Test", maxFiles: 1 });
+    mockDocumentRepo.find.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: "existing-doc-id" }]);
 
     await expect(service.evaluateAssignment(request)).resolves.toMatchObject({
       allowed: true,
@@ -120,7 +122,7 @@ describe('RequirementDocumentGuardService', () => {
   it('uses transactionServiceId as the quota scope when available', async () => {
     await service.evaluateAssignment(request);
 
-    expect(mockDocumentRepo.count).toHaveBeenCalledWith({
+    expect(mockDocumentRepo.find).toHaveBeenCalledWith({
       where: expect.objectContaining({
         transactionServiceId: 'tx-service-1',
       }),
@@ -137,7 +139,7 @@ describe('RequirementDocumentGuardService', () => {
 
   it('excludes the parent document from capacity checks during composite upload', async () => {
     // We mock count to return 0, representing the fact that the query successfully excluded the parent doc
-    mockDocumentRepo.count.mockResolvedValueOnce(0);
+    mockDocumentRepo.find.mockResolvedValueOnce([]);
 
     await expect(service.evaluateAssignment({ ...request, parentDocumentId: 'parent-doc' })).resolves.toMatchObject({
       allowed: true,
@@ -146,7 +148,7 @@ describe('RequirementDocumentGuardService', () => {
     });
 
     // Verify Not(In(...)) was used
-    expect(mockDocumentRepo.count).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mockDocumentRepo.find).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ id: expect.any(Object) }),
     }));
   });

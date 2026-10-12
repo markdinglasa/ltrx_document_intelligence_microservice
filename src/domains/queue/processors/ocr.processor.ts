@@ -563,7 +563,11 @@ export class OcrProcessor extends WorkerHost {
         }),
       );
 
-      if (guarded.decision.outcome === 'DUPLICATE' && !parentDocumentId) {
+      if (
+        guarded.decision.outcome === 'DUPLICATE' ||
+        (guarded.decision.outcome === 'MAX_FILES_REACHED' &&
+          guarded.decision.existingDocumentId)
+      ) {
         await this.documentRoutingNotificationService.publish({
           userId,
           transactionId,
