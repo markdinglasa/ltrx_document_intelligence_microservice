@@ -4,6 +4,7 @@ import { Queue } from 'bullmq';
 
 export type DocumentRoutingWarningReason =
   | 'DUPLICATE'
+  | 'MAX_FILES_REACHED'
   | 'UNCLASSIFIED'
   | 'ORPHAN_PAGE'
   | 'INVALID_CLASSIFICATION'

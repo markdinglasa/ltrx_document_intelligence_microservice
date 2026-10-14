@@ -564,6 +564,64 @@ describe('OcrProcessor', () => {
         }),
       );
     });
+
+    it('should emit DOCUMENT_ROUTING_WARNING with reason MAX_FILES_REACHED when existingDocumentId is present', async () => {
+      mockClassificationService.classifyDocument.mockResolvedValueOnce({
+        requirementId: MOCK_REQ_ID,
+        requirementName: 'Transfer Certificate of Title',
+        confidence: 0.95,
+      });
+
+      mockReqRepo.findOne.mockResolvedValueOnce({
+        id: MOCK_REQ_ID,
+        name: 'Transfer Certificate of Title',
+        maxFiles: 1,
+      });
+
+      mockRequirementDocumentGuardService.withAssignmentGuard.mockImplementationOnce(
+        async (
+          _request: unknown,
+          operation: (decision: unknown, manager: unknown) => Promise<unknown>,
+        ) => {
+          const decision = {
+            allowed: false,
+            outcome: 'MAX_FILES_REACHED',
+            category: 'OTHER_FILES',
+            requirementId: null,
+            existingDocumentId: 'existing-doc-123',
+            requirementName: 'Transfer Certificate of Title',
+            message:
+              "Requirement 'Transfer Certificate of Title' has reached its maximum allowed file(s) (1).",
+          };
+          return {
+            decision,
+            result: await operation(decision, { getRepository: jest.fn(() => mockDocRepo) }),
+          };
+        },
+      );
+
+      const mockJob = {
+        data: {
+          documentId: MOCK_DOC_ID,
+          transactionId: MOCK_TX_ID,
+          serviceId: MOCK_SERVICE_ID,
+          userId: MOCK_USER_ID,
+          s3Key: 'docs/duplicate-title.pdf',
+          fileName: 'duplicate-title.pdf',
+        },
+      } as unknown as Job;
+
+      await processor.process(mockJob);
+
+      expect(mockDocumentRoutingNotificationService.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: MOCK_DOC_ID,
+          reason: 'MAX_FILES_REACHED',
+          existingDocumentId: 'existing-doc-123',
+          requirementName: 'Transfer Certificate of Title',
+        }),
+      );
+    });
   });
 
   describe('process (unreadable document)', () => {

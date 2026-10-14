@@ -573,7 +573,7 @@ export class OcrProcessor extends WorkerHost {
           transactionId,
           documentId,
           fileName,
-          reason: 'DUPLICATE',
+          reason: guarded.decision.outcome === 'DUPLICATE' ? 'DUPLICATE' : 'MAX_FILES_REACHED',
           requirementId: activeRequirementId,
           requirementName: guarded.decision.requirementName || requirementName,
           existingDocumentId: guarded.decision.existingDocumentId || null,
