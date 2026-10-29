@@ -3,7 +3,7 @@ import { Controller, Get, Param, Post } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import { CronManagementService } from './cron-management.service.js';
 
-@Controller('ocr/cron-jobs')
+@Controller(['ocr/cron-jobs', 'internal/cron-jobs'])
 export class CronManagementController {
   constructor(
     @InjectQueue('ocr-reconciliation') private readonly ocrQueue: Queue,
@@ -26,8 +26,9 @@ export class CronManagementController {
         timezone: 'UTC',
         job: 'OCR Reconciliation',
         lastExecution: meta.lastExecution,
-        nextExecution: job ? new Date(`${job.next ?? ''}`) : null,
+        nextExecution: job?.next ? new Date(Number(job.next)) : null,
         isPaused: meta.paused,
+        service: 'ocr-microservice',
       },
     ];
   }
