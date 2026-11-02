@@ -69,4 +69,7 @@ WORKDIR /app
 EXPOSE 5201 5202
 
 # Run the application using npm script
+ARG GIT_COMMIT_SHA=unknown
+ENV GIT_COMMIT_SHA=$GIT_COMMIT_SHA
+
 CMD ["npm", "run", "start:prod"]
