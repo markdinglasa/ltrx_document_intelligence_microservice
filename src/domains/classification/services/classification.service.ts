@@ -1,29 +1,36 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
-import { BedrockService } from '../../../shared/infrastructure/aws/bedrock.service.js';
+import { assessOcrQuality } from '../../../shared/common/ocr-quality.util.js';
+import {
+  BedrockService,
+  isNonRetryableBedrockError,
+} from '../../../shared/infrastructure/aws/bedrock.service.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
 import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import ServiceChecklistEntity from '../../../shared/infrastructure/database/entities/service-checklist.entity.js';
 import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
-import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
 import {
   computeTokenOverlapRatio,
   getConfidenceTier,
   matchesDocumentAlias,
+  normalizeRequirementName,
   tokenizeText,
 } from '../constants/document-aliases.js';
+import { getDefaultPromptForRequirement } from '../constants/philippine-real-estate-prompts.js';
 import {
   ClassificationContext,
+  ClassificationEvidenceCategory,
   ClassificationResolutionMethod,
   ClassificationResult,
+  ClassificationReviewReason,
   IClassificationService,
   MultiPageClassificationGroup,
   RequirementCandidate,
 } from './classification.service.abstract.js';
 
 export const CONTINUATION_PATTERNS = [
-  /acknowledg[e]?ment/i,
+  /acknowledge?ment/i,
   /in\s+witness\s+whereof/i,
   /before\s+me,?\s+a\s+notary\s+public/i,
   /page\s+\d+\s+of\s+\d+/i,
@@ -56,23 +63,62 @@ export class ClassificationService extends IClassificationService {
    * 2. RequirementMappingEntity for serviceId (cross-requirement mappings)
    * 3. Fallback: all active DOCUMENT requirements in the database
    */
+
   private async getRequirementContext(serviceId: string): Promise<{
     candidates: RequirementCandidate[];
     requirementNames: string[];
     nameToIdMap: Map<string, string>;
+    ambiguousRequirementNames: Set<string>;
   }> {
     if (!isValidGuid(serviceId)) {
       return {
         candidates: [],
         requirementNames: [],
         nameToIdMap: new Map(),
+        ambiguousRequirementNames: new Set(),
       };
     }
 
     const nameToIdMap = new Map<string, string>();
+    const ambiguousRequirementNames = new Set<string>();
     const candidateMap = new Map<string, RequirementCandidate>();
 
-    // 1. Fetch requirements configured in Service Checklist
+    const registerName = (name: string, id: string) => {
+      const normalized = normalizeRequirementName(name);
+      if (!normalized) return;
+      const existing = nameToIdMap.get(normalized);
+      if (existing && existing !== id) {
+        ambiguousRequirementNames.add(normalized);
+        nameToIdMap.delete(normalized);
+        this.logger.warn(
+          `Ambiguous requirement name in service checklist: "${name}" conflicts with requirement IDs ${existing} and ${id}`,
+        );
+        return;
+      }
+      if (!ambiguousRequirementNames.has(normalized)) nameToIdMap.set(normalized, id);
+    };
+
+    await this.fetchChecklistRequirements(serviceId, candidateMap, registerName);
+    await this.fetchMappedRequirements(serviceId, candidateMap, registerName);
+
+    if (candidateMap.size === 0) {
+      await this.fetchFallbackRequirements(candidateMap, registerName);
+    }
+
+    const candidates = Array.from(candidateMap.values());
+    return {
+      candidates,
+      requirementNames: candidates.map((c) => c.name),
+      nameToIdMap,
+      ambiguousRequirementNames,
+    };
+  }
+
+  private async fetchChecklistRequirements(
+    serviceId: string,
+    candidateMap: Map<string, RequirementCandidate>,
+    registerName: (name: string, id: string) => void,
+  ): Promise<void> {
     try {
       const checklists = await this.serviceChecklistRepo.find({
         where: { serviceId, isActive: true, deletedDate: IsNull() },
@@ -81,36 +127,41 @@ export class ClassificationService extends IClassificationService {
 
       for (const item of checklists || []) {
         const req = item.requirement;
-        if (req && (!req.type || req.type === 'DOCUMENT') && req.isActive) {
+        if (
+          req &&
+          (!req.type || req.type === 'DOCUMENT') &&
+          (req.isActive === true ||
+            req.isActive === 1 ||
+            (Buffer.isBuffer(req.isActive) && req.isActive[0] === 1))
+        ) {
           const reqId = sanitizeGuid(req.id);
           if (reqId && !candidateMap.has(reqId)) {
-            const prompt =
-              req.classificationPrompt ||
-              getDefaultPromptForRequirement(req.requirementCode, req.name);
+            const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
               name: req.name,
-              code: req.requirementCode,
               prompt,
               description: req.description || undefined,
             };
 
             candidateMap.set(reqId, candidate);
-            nameToIdMap.set(req.name, reqId);
-            nameToIdMap.set(req.name.toLowerCase().trim(), reqId);
-            if (req.requirementCode) {
-              nameToIdMap.set(req.requirementCode, reqId);
-              nameToIdMap.set(req.requirementCode.toLowerCase().trim(), reqId);
-            }
+            registerName(req.name, reqId);
           }
         }
       }
     } catch (err: any) {
-      this.logger.warn(`Error querying service checklists for service ${serviceId}: ${err.message}`);
+      this.logger.warn(
+        `Error querying service checklists for service ${serviceId}: ${err.message}`,
+      );
     }
+  }
 
-    // 2. Fetch requirements configured in Requirement Mappings
+  private async fetchMappedRequirements(
+    serviceId: string,
+    candidateMap: Map<string, RequirementCandidate>,
+    registerName: (name: string, id: string) => void,
+  ): Promise<void> {
     try {
       const mappings = await this.requirementMappingRepo.find({
         where: { serviceId, deletedDate: IsNull() },
@@ -125,27 +176,22 @@ export class ClassificationService extends IClassificationService {
           if (
             requirement &&
             (!requirement.type || requirement.type === 'DOCUMENT') &&
-            requirement.isActive
+            (requirement.isActive === true ||
+              requirement.isActive === 1 ||
+              (Buffer.isBuffer(requirement.isActive) && requirement.isActive[0] === 1))
           ) {
             const prompt =
-              requirement.classificationPrompt ||
-              getDefaultPromptForRequirement(requirement.requirementCode, requirement.name);
+              requirement.classificationPrompt || getDefaultPromptForRequirement(requirement.name);
 
             const candidate: RequirementCandidate = {
               id: reqId,
               name: requirement.name,
-              code: requirement.requirementCode,
               prompt,
               description: requirement.description || undefined,
             };
 
             candidateMap.set(reqId, candidate);
-            nameToIdMap.set(requirement.name, reqId);
-            nameToIdMap.set(requirement.name.toLowerCase().trim(), reqId);
-            if (requirement.requirementCode) {
-              nameToIdMap.set(requirement.requirementCode, reqId);
-              nameToIdMap.set(requirement.requirementCode.toLowerCase().trim(), reqId);
-            }
+            registerName(requirement.name, reqId);
           }
         }
       }
@@ -154,126 +200,173 @@ export class ClassificationService extends IClassificationService {
         `Error querying requirement mappings for service ${serviceId}: ${err.message}`,
       );
     }
+  }
 
-    // 3. Fallback: If no document requirements found for serviceId, load all active DOCUMENT requirements
-    if (candidateMap.size === 0) {
-      try {
-        const allDocRequirements = await this.requirementRepo.find({
-          where: { type: 'DOCUMENT', isActive: true, deletedDate: IsNull() },
-        });
+  private async fetchFallbackRequirements(
+    candidateMap: Map<string, RequirementCandidate>,
+    registerName: (name: string, id: string) => void,
+  ): Promise<void> {
+    try {
+      const allDocRequirements = await this.requirementRepo.find({
+        where: { type: 'DOCUMENT', isActive: true, deletedDate: IsNull() },
+      });
 
-        for (const req of allDocRequirements || []) {
-          const reqId = sanitizeGuid(req.id);
-          if (reqId && !candidateMap.has(reqId)) {
-            const prompt =
-              req.classificationPrompt ||
-              getDefaultPromptForRequirement(req.requirementCode, req.name);
+      for (const req of allDocRequirements || []) {
+        const reqId = sanitizeGuid(req.id);
+        if (reqId && !candidateMap.has(reqId)) {
+          const prompt = req.classificationPrompt || getDefaultPromptForRequirement(req.name);
 
-            const candidate: RequirementCandidate = {
-              id: reqId,
-              name: req.name,
-              code: req.requirementCode,
-              prompt,
-              description: req.description || undefined,
-            };
+          const candidate: RequirementCandidate = {
+            id: reqId,
+            name: req.name,
+            prompt,
+            description: req.description || undefined,
+          };
 
-            candidateMap.set(reqId, candidate);
-            nameToIdMap.set(req.name, reqId);
-            nameToIdMap.set(req.name.toLowerCase().trim(), reqId);
-            if (req.requirementCode) {
-              nameToIdMap.set(req.requirementCode, reqId);
-              nameToIdMap.set(req.requirementCode.toLowerCase().trim(), reqId);
-            }
-          }
+          candidateMap.set(reqId, candidate);
+          registerName(req.name, reqId);
         }
-      } catch (err: any) {
-        this.logger.warn(`Error querying fallback document requirements: ${err.message}`);
       }
+    } catch (err: any) {
+      this.logger.warn(`Error querying fallback document requirements: ${err.message}`);
     }
-
-    const candidates = Array.from(candidateMap.values());
-    return {
-      candidates,
-      requirementNames: candidates.map((c) => c.name),
-      nameToIdMap,
-    };
   }
 
   /**
-   * Resolves a requirement name or code returned by Bedrock back to its requirement UUID
+   * Resolves a requirement name returned by Bedrock back to its requirement UUID
    * along with the resolution method used.
    */
+
   resolveRequirement(
     returnedName: string,
     nameToIdMap: Map<string, string>,
     candidates: RequirementCandidate[],
+    ambiguousRequirementNames: Set<string> = new Set(),
   ): { id: string | null; method: ClassificationResolutionMethod } {
     if (!returnedName) {
       return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
     }
     const clean = returnedName.trim();
-    const lower = clean.toLowerCase();
+    const normalized = normalizeRequirementName(clean);
 
-    // 1. Exact match
-    if (nameToIdMap.has(clean)) {
-      return { id: sanitizeGuid(nameToIdMap.get(clean)), method: ClassificationResolutionMethod.EXACT_MATCH };
-    }
-    if (nameToIdMap.has(lower)) {
-      return { id: sanitizeGuid(nameToIdMap.get(lower)), method: ClassificationResolutionMethod.EXACT_MATCH };
-    }
+    let result = this.resolveExactMatch(normalized, clean, nameToIdMap, ambiguousRequirementNames);
+    if (result) return result;
 
-    // 2. Code match
-    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
-    if (byCode) {
-      return { id: sanitizeGuid(byCode.id), method: ClassificationResolutionMethod.CODE_MATCH };
-    }
+    result = this.resolveSlashComponentMatch(normalized, clean, candidates);
+    if (result) return result;
 
-    // 3. Slash-separated component match (e.g., "Transfer Certificate of Title" matches "CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title")
-    for (const c of candidates) {
-      if (c.name.includes('/')) {
-        const parts = c.name.split('/').map((p) => p.trim().toLowerCase());
-        if (parts.some((p) => p === lower || lower.includes(p) || p.includes(lower))) {
-          return { id: sanitizeGuid(c.id), method: ClassificationResolutionMethod.SLASH_COMPONENT };
-        }
-      }
-    }
+    result = this.resolveAliasMatch(clean, candidates);
+    if (result) return result;
 
-    // 4. Substring match
-    const bySubstring = candidates.find(
-      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
+    result = this.resolveTokenOverlapMatch(clean, candidates);
+    if (result) return result;
+
+    return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+  }
+
+  private resolveExactMatch(
+    normalized: string,
+    clean: string,
+    nameToIdMap: Map<string, string>,
+    ambiguousRequirementNames: Set<string>,
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
+    if (ambiguousRequirementNames.has(normalized)) {
+      this.logger.warn(`Ambiguous classifier requirement name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    }
+    if (nameToIdMap.has(normalized)) {
+      return {
+        id: sanitizeGuid(nameToIdMap.get(normalized)),
+        method: ClassificationResolutionMethod.EXACT_MATCH,
+      };
+    }
+    const normalizedMapMatches = Array.from(nameToIdMap.entries()).filter(
+      ([name]) => normalizeRequirementName(name) === normalized,
     );
-    if (bySubstring) {
-      return { id: sanitizeGuid(bySubstring.id), method: ClassificationResolutionMethod.SUBSTRING_MATCH };
+    const normalizedMapIds = new Set(normalizedMapMatches.map(([, id]) => id));
+    if (normalizedMapIds.size === 1) {
+      return {
+        id: sanitizeGuid(normalizedMapMatches[0][1]),
+        method: ClassificationResolutionMethod.EXACT_MATCH,
+      };
     }
-
-    // 5. Philippine Document Alias / Acronym match (e.g. CTC, DOAS, SPA, TCT, CCT)
-    for (const c of candidates) {
-      if (matchesDocumentAlias(clean, c.name)) {
-        return { id: sanitizeGuid(c.id), method: ClassificationResolutionMethod.ALIAS_MATCH };
-      }
+    if (normalizedMapIds.size > 1) {
+      this.logger.warn(`Ambiguous normalized requirement name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
     }
+    return null;
+  }
 
-    // 6. Word Token Overlap Scoring (handles word reordering e.g., "Notarized Deed of Absolute Sale")
+  private resolveSlashComponentMatch(
+    normalized: string,
+    clean: string,
+    candidates: RequirementCandidate[],
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
+    const slashMatches = candidates.filter((c) =>
+      c.name.split('/').some((part) => normalizeRequirementName(part) === normalized),
+    );
+    if (slashMatches.length === 1) {
+      return {
+        id: sanitizeGuid(slashMatches[0].id),
+        method: ClassificationResolutionMethod.SLASH_COMPONENT,
+      };
+    }
+    if (slashMatches.length > 1) {
+      this.logger.warn(`Ambiguous slash-component classifier name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    }
+    return null;
+  }
+
+  private resolveAliasMatch(
+    clean: string,
+    candidates: RequirementCandidate[],
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
+    const aliasMatches = candidates.filter((c) => matchesDocumentAlias(clean, c.name));
+    if (aliasMatches.length === 1) {
+      this.logger.debug(`Alias-based requirement resolution for "${clean}"`);
+      return {
+        id: sanitizeGuid(aliasMatches[0].id),
+        method: ClassificationResolutionMethod.ALIAS_MATCH,
+      };
+    }
+    if (aliasMatches.length > 1) {
+      this.logger.warn(`Ambiguous alias classifier name: "${clean}"`);
+      return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    }
+    return null;
+  }
+
+  private resolveTokenOverlapMatch(
+    clean: string,
+    candidates: RequirementCandidate[],
+  ): { id: string | null; method: ClassificationResolutionMethod } | null {
     const returnedTokens = tokenizeText(clean);
     if (returnedTokens.size > 0) {
       let bestCandidate: { candidate: RequirementCandidate; score: number } | null = null;
+      let tied = false;
       for (const c of candidates) {
         const candidateTokens = tokenizeText(c.name);
         const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
         if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
           bestCandidate = { candidate: c, score };
+          tied = false;
+        } else if (bestCandidate && score >= 0.5 && score === bestCandidate.score) {
+          tied = true;
         }
       }
-      if (bestCandidate) {
-        return { id: sanitizeGuid(bestCandidate.candidate.id), method: ClassificationResolutionMethod.TOKEN_OVERLAP };
+      if (bestCandidate && !tied) {
+        return {
+          id: sanitizeGuid(bestCandidate.candidate.id),
+          method: ClassificationResolutionMethod.TOKEN_OVERLAP,
+        };
       }
     }
-
-    return { id: null, method: ClassificationResolutionMethod.UNRESOLVED };
+    return null;
   }
 
   /**
-   * Resolves a requirement name or code returned by Bedrock back to its requirement UUID.
+   * Resolves a requirement name returned by Bedrock back to its requirement UUID.
    */
   resolveRequirementId(
     returnedName: string,
@@ -292,7 +385,8 @@ export class ClassificationService extends IClassificationService {
     context?: ClassificationContext,
   ): Promise<ClassificationResult | null> {
     try {
-      const { candidates, nameToIdMap } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap, ambiguousRequirementNames } =
+        await this.getRequirementContext(serviceId);
 
       if (candidates.length === 0) {
         return null;
@@ -301,19 +395,14 @@ export class ClassificationService extends IClassificationService {
       const result = await this.bedrockService.classifyDocument(ocrText, candidates, context);
 
       if (result?.requirementName) {
-        const resolution = this.resolveRequirement(result.requirementName, nameToIdMap, candidates);
-        const confidence = result.confidence || 0;
-        const confidenceTier = getConfidenceTier(confidence);
-        const requiresManualReview = confidenceTier === 'LOW';
-
-        return {
-          requirementId: resolution.id,
-          requirementName: result.requirementName,
-          confidence,
-          confidenceTier,
-          resolutionMethod: resolution.method,
-          requiresManualReview,
-        };
+        return this.buildClassificationResult(
+          result,
+          ocrText,
+          candidates,
+          nameToIdMap,
+          ambiguousRequirementNames,
+          context,
+        );
       }
 
       return null;
@@ -321,6 +410,217 @@ export class ClassificationService extends IClassificationService {
       this.logger.error(`Error classifying document: ${error.message}`, error.stack);
       throw error;
     }
+  }
+
+  private buildClassificationResult(
+    result: { requirementName?: string; confidence?: number },
+    ocrText: string,
+    candidates: RequirementCandidate[],
+    nameToIdMap: Map<string, string>,
+    ambiguousRequirementNames: Set<string>,
+    context?: ClassificationContext,
+  ): ClassificationResult {
+    const resolution = this.resolveRequirement(
+      result.requirementName || '',
+      nameToIdMap,
+      candidates,
+      ambiguousRequirementNames,
+    );
+    const confidence = result.confidence || 0;
+    const quality = assessOcrQuality(ocrText, context?.ocrConfidence);
+    let candidate = candidates.find((item) => item.id === resolution.id);
+    candidate = this.reconcileCandidateParty(candidate, candidates, context?.fileName);
+    const resolvedRequirementId = candidate?.id || resolution.id;
+    const resolvedRequirementName = candidate?.name || result.requirementName || '';
+
+    const evidence = this.getClassificationEvidence(ocrText, resolvedRequirementName);
+    const evidenceSufficient = evidence.score >= 0.5;
+    const partyReviewReason = this.getGovernmentIdPartyReviewReason(
+      ocrText,
+      candidate,
+      candidates,
+      context,
+    );
+
+    const reviewReasons = [
+      ...(!quality.isReadable || quality.requiresManualReview
+        ? [ClassificationReviewReason.LOW_OCR_QUALITY]
+        : []),
+      ...(evidenceSufficient ? [] : [ClassificationReviewReason.WEAK_ID_EVIDENCE]),
+      ...(partyReviewReason ? [partyReviewReason] : []),
+      ...(resolvedRequirementId ? [] : [ClassificationReviewReason.UNRESOLVED_REQUIREMENT]),
+      ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
+    ];
+
+    const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
+    const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
+
+    return {
+      requirementId: requiresManualReview ? null : resolvedRequirementId,
+      requirementName: resolvedRequirementName,
+      confidence,
+      confidenceTier,
+      resolutionMethod: resolution.method,
+      requiresManualReview,
+      reviewReason: reviewReasons.join(','),
+      qualityScore: quality.qualityScore,
+      evidenceScore: evidence.score,
+      evidenceCategory: evidence.category,
+    };
+  }
+
+  private getClassificationEvidence(
+    ocrText: string,
+    candidateName: string,
+  ): { score: number; category: ClassificationEvidenceCategory } {
+    // Fix 2: When the OCR text contains a government ID alias that maps to this candidate,
+    // it IS strong evidence — return full score immediately instead of relying on token overlap.
+    if (matchesDocumentAlias(ocrText, candidateName)) {
+      return {
+        score: 1,
+        category: this.isGovernmentIdRequirementName(candidateName)
+          ? 'GOVERNMENT_ID'
+          : 'REQUIREMENT_TEXT',
+      };
+    }
+
+    const textTokens = tokenizeText(ocrText);
+    const candidateTokens = tokenizeText(candidateName);
+    let matchedTokens = 0;
+    for (const token of candidateTokens) {
+      if (textTokens.has(token)) {
+        matchedTokens++;
+      }
+    }
+
+    if (matchedTokens === 0 || candidateTokens.size === 0) {
+      return { score: 0, category: 'NONE' };
+    }
+
+    return {
+      score: computeTokenOverlapRatio(textTokens, candidateTokens),
+      category: 'REQUIREMENT_TEXT',
+    };
+  }
+
+  private getGovernmentIdPartyReviewReason(
+    ocrText: string,
+    candidate: RequirementCandidate | undefined,
+    candidates: RequirementCandidate[],
+    context?: ClassificationContext,
+  ): ClassificationReviewReason | undefined {
+    if (!candidate || !this.isGovernmentIdRequirement(candidate)) {
+      return undefined;
+    }
+
+    const candidateParty = this.getRequirementParty(candidate.name);
+    if (!candidateParty) {
+      return undefined;
+    }
+
+    // Fix 1a: Seller IDs — return a soft informational reason instead of a hard blocker.
+    // Identity verification for the seller cannot be reliably determined from OCR text alone,
+    // so we allow auto-classification and surface the soft flag as an audit note only.
+    if (candidateParty === 'SELLER') {
+      this.logger.debug(
+        `Seller ID requirement '${candidate.name}' classified with soft party review flag.`,
+      );
+      // Return undefined here so classification is NOT blocked. The audit trail will note the party.
+      return undefined;
+    }
+
+    // Fix 1b: Buyer IDs — verify name presence only when we actually have a name to check.
+    // If no applicant name is available (e.g., standalone test upload), do not block classification.
+    const expectedName = context?.buyerName || context?.applicantName;
+    if (!expectedName) {
+      this.logger.debug(
+        `No applicant name in context for Buyer ID requirement '${candidate.name}'. Allowing classification without name verification.`,
+      );
+      return undefined;
+    }
+
+    if (!this.hasPartyNameEvidence(ocrText, expectedName)) {
+      return ClassificationReviewReason.PARTY_IDENTITY_UNVERIFIED;
+    }
+
+    return undefined;
+  }
+
+  private isGovernmentIdRequirement(candidate: RequirementCandidate): boolean {
+    const descriptor = [candidate.name, candidate.prompt, candidate.description]
+      .filter(Boolean)
+      .join(' ');
+    return this.isGovernmentIdRequirementName(descriptor);
+  }
+
+  private isGovernmentIdRequirementName(value: string): boolean {
+    return (
+      /(?:valid\s+)?government(?:\s+issued)?[\s-]*(?:id|identification)/i.test(value) ||
+      /(?:id|identification).*\b(?:buyer|seller|applicant|vendor)\b/i.test(value)
+    );
+  }
+
+  private getRequirementParty(requirementName: string): 'BUYER' | 'SELLER' | null {
+    if (/\b(?:buyer|applicant)\b/i.test(requirementName)) {
+      return 'BUYER';
+    }
+    if (/\b(?:seller|vendor)\b/i.test(requirementName)) {
+      return 'SELLER';
+    }
+    return null;
+  }
+
+  private hasPartyNameEvidence(ocrText: string, expectedName: string): boolean {
+    const expectedTokens = tokenizeText(expectedName);
+    if (expectedTokens.size < 2) {
+      return false;
+    }
+    return computeTokenOverlapRatio(tokenizeText(ocrText), expectedTokens) >= 0.67;
+  }
+
+  private reconcileCandidateParty(
+    candidate: RequirementCandidate | undefined,
+    candidates: RequirementCandidate[],
+    fileName?: string,
+  ): RequirementCandidate | undefined {
+    if (!candidate || !fileName) {
+      return candidate;
+    }
+
+    if (!this.isGovernmentIdRequirement(candidate)) {
+      return candidate;
+    }
+
+    const fileIsBuyer = /\b(buyer|applicant)\b/i.test(fileName);
+    const fileIsSeller = /\b(seller|vendor)\b/i.test(fileName);
+
+    if (fileIsBuyer && !fileIsSeller && this.getRequirementParty(candidate.name) === 'SELLER') {
+      const buyerMatch = candidates.find(
+        (c) => this.isGovernmentIdRequirement(c) && this.getRequirementParty(c.name) === 'BUYER',
+      );
+      if (buyerMatch) {
+        this.logger.log(
+          `Reconciled government ID from '${candidate.name}' to Buyer requirement '${buyerMatch.name}' based on filename '${fileName}'`,
+        );
+        return buyerMatch;
+      }
+    } else if (
+      fileIsSeller &&
+      !fileIsBuyer &&
+      this.getRequirementParty(candidate.name) === 'BUYER'
+    ) {
+      const sellerMatch = candidates.find(
+        (c) => this.isGovernmentIdRequirement(c) && this.getRequirementParty(c.name) === 'SELLER',
+      );
+      if (sellerMatch) {
+        this.logger.log(
+          `Reconciled government ID from '${candidate.name}' to Seller requirement '${sellerMatch.name}' based on filename '${fileName}'`,
+        );
+        return sellerMatch;
+      }
+    }
+
+    return candidate;
   }
 
   /**
@@ -339,45 +639,48 @@ export class ClassificationService extends IClassificationService {
   private consolidateGroups(
     groups: MultiPageClassificationGroup[],
   ): MultiPageClassificationGroup[] {
-    const consolidatedMap = new Map<string, MultiPageClassificationGroup>();
+    const consolidated: MultiPageClassificationGroup[] = [];
 
     for (const group of groups) {
-      const key = group.requirementId
-        ? `id:${group.requirementId}`
-        : `name:${group.requirementName.toLowerCase().trim()}`;
+      const pages = [...group.pages].sort((a, b) => a - b);
+      const previous = consolidated.at(-1);
+      const sameRequirement =
+        previous &&
+        (previous.requirementId && group.requirementId
+          ? previous.requirementId === group.requirementId
+          : previous.requirementName.toLowerCase().trim() ===
+            group.requirementName.toLowerCase().trim());
+      const previousPage = previous?.pages.at(-1);
+      const isContiguous = previousPage !== undefined && pages[0] === previousPage + 1;
 
-      if (consolidatedMap.has(key)) {
-        const existing = consolidatedMap.get(key)!;
-        // Merge and deduplicate pages
-        const mergedPages = Array.from(new Set([...existing.pages, ...group.pages])).sort(
-          (a, b) => a - b,
-        );
-        existing.pages = mergedPages;
-        existing.confidence = Math.max(existing.confidence, group.confidence);
-        existing.confidenceTier = getConfidenceTier(existing.confidence);
-        if (group.resolutionMethod && !existing.resolutionMethod) {
-          existing.resolutionMethod = group.resolutionMethod;
+      if (previous && sameRequirement && isContiguous) {
+        previous.pages = Array.from(new Set([...previous.pages, ...pages])).sort((a, b) => a - b);
+        previous.confidence = Math.max(previous.confidence, group.confidence);
+        previous.confidenceTier = getConfidenceTier(previous.confidence);
+        if (group.resolutionMethod && !previous.resolutionMethod) {
+          previous.resolutionMethod = group.resolutionMethod;
         }
-        existing.requiresManualReview =
-          existing.confidenceTier === 'LOW' ||
-          Boolean(existing.requiresManualReview) ||
+        previous.requiresManualReview =
+          previous.confidenceTier === 'LOW' ||
+          Boolean(previous.requiresManualReview) ||
           Boolean(group.requiresManualReview);
-      } else {
-        const confidence = group.confidence || 0;
-        const confidenceTier = group.confidenceTier || getConfidenceTier(confidence);
-        consolidatedMap.set(key, {
-          requirementId: group.requirementId,
-          requirementName: group.requirementName,
-          pages: [...group.pages].sort((a, b) => a - b),
-          confidence,
-          confidenceTier,
-          resolutionMethod: group.resolutionMethod,
-          requiresManualReview: group.requiresManualReview ?? (confidenceTier === 'LOW'),
-        });
+        continue;
       }
+
+      const confidence = group.confidence || 0;
+      const confidenceTier = group.confidenceTier || getConfidenceTier(confidence);
+      consolidated.push({
+        requirementId: group.requirementId,
+        requirementName: group.requirementName,
+        pages,
+        confidence,
+        confidenceTier,
+        resolutionMethod: group.resolutionMethod,
+        requiresManualReview: group.requiresManualReview ?? confidenceTier === 'LOW',
+      });
     }
 
-    return Array.from(consolidatedMap.values());
+    return consolidated;
   }
 
   /**
@@ -396,7 +699,8 @@ export class ClassificationService extends IClassificationService {
         return [];
       }
 
-      const { candidates, nameToIdMap } = await this.getRequirementContext(serviceId);
+      const { candidates, nameToIdMap, ambiguousRequirementNames } =
+        await this.getRequirementContext(serviceId);
 
       let initialGroups: MultiPageClassificationGroup[] = [];
 
@@ -410,22 +714,68 @@ export class ClassificationService extends IClassificationService {
           );
 
           if (multiPageResults && multiPageResults.length > 0) {
+            const combinedText = pageTexts.map((page) => page.text).join('\n');
+            const documentQuality = assessOcrQuality(combinedText, context?.ocrConfidence);
             initialGroups = multiPageResults.map((res) => {
-              const resolution = this.resolveRequirement(res.requirementName, nameToIdMap, candidates);
+              const groupText = pageTexts
+                .filter((page) => res.pages.includes(page.pageNumber))
+                .map((page) => page.text)
+                .join('\n');
+              const resolution = this.resolveRequirement(
+                res.requirementName,
+                nameToIdMap,
+                candidates,
+                ambiguousRequirementNames,
+              );
               const confidence = typeof res.confidence === 'number' ? res.confidence : 0.85;
-              const confidenceTier = getConfidenceTier(confidence);
+              let candidate = candidates.find((item) => item.id === resolution.id);
+              candidate = this.reconcileCandidateParty(candidate, candidates, context?.fileName);
+              const resolvedRequirementId = candidate?.id || resolution.id;
+              const resolvedRequirementName = candidate?.name || res.requirementName;
+
+              const evidence = this.getClassificationEvidence(
+                groupText,
+                candidate?.name || res.requirementName,
+              );
+              const partyReviewReason = this.getGovernmentIdPartyReviewReason(
+                groupText,
+                candidate,
+                candidates,
+                context,
+              );
+              const reviewReasons = [
+                ...(!documentQuality.isReadable || documentQuality.requiresManualReview
+                  ? [ClassificationReviewReason.LOW_OCR_QUALITY]
+                  : []),
+                ...(evidence.score < 0.5 ? [ClassificationReviewReason.WEAK_ID_EVIDENCE] : []),
+                ...(partyReviewReason ? [partyReviewReason] : []),
+                ...(resolvedRequirementId
+                  ? []
+                  : [ClassificationReviewReason.UNRESOLVED_REQUIREMENT]),
+                ...(confidence < 0.6 ? [ClassificationReviewReason.LOW_MODEL_CONFIDENCE] : []),
+              ];
+              const requiresManualReview = reviewReasons.length > 0 || confidence < 0.6;
+              const confidenceTier = requiresManualReview ? 'LOW' : getConfidenceTier(confidence);
               return {
-                requirementId: resolution.id,
-                requirementName: res.requirementName,
+                requirementId: requiresManualReview ? null : resolvedRequirementId,
+                requirementName: resolvedRequirementName,
                 pages: res.pages,
                 confidence,
                 confidenceTier,
                 resolutionMethod: resolution.method,
-                requiresManualReview: confidenceTier === 'LOW',
+                requiresManualReview,
+                reviewReason: reviewReasons.join(','),
+                qualityScore: documentQuality.qualityScore,
+                evidenceScore: evidence.score,
+                evidenceCategory: evidence.category,
               };
             });
           }
         } catch (bedrockErr: any) {
+          if (isNonRetryableBedrockError(bedrockErr)) {
+            throw bedrockErr;
+          }
+
           this.logger.warn(
             `Multi-page Bedrock classification failed, falling back to page-by-page: ${bedrockErr.message}`,
           );
@@ -488,10 +838,11 @@ export class ClassificationService extends IClassificationService {
       const currentReqName = cp.classification?.requirementName || 'Unclassified';
       const currentReqId = cp.classification?.requirementId || null;
       const currentConfidence = cp.classification?.confidence || 0;
-      const confidenceTier = cp.classification?.confidenceTier || getConfidenceTier(currentConfidence);
+      const confidenceTier =
+        cp.classification?.confidenceTier || getConfidenceTier(currentConfidence);
       const resolutionMethod = cp.classification?.resolutionMethod;
       const requiresManualReview =
-        cp.classification?.requiresManualReview ?? (confidenceTier === 'LOW');
+        cp.classification?.requiresManualReview ?? confidenceTier === 'LOW';
       const isContinuation = this.isContinuationPage(cp.text);
 
       if (

@@ -17,8 +17,12 @@ export interface FieldExtractionResult {
 
 export interface RequirementCandidate {
   name: string;
-  code?: string;
   prompt?: string;
+  description?: string;
+}
+
+export interface FieldExtractionRequest {
+  name: string;
   description?: string;
 }
 
@@ -27,6 +31,7 @@ export interface ClassificationContext {
   sellerName?: string;
   applicantName?: string;
   transactionNumber?: string;
+  fileName?: string;
 }
 
 export abstract class IBedrockService {
@@ -45,5 +50,9 @@ export abstract class IBedrockService {
   ): Promise<MultiPageGroupResult[]>;
 
   /** Extract specific fields from the document text. */
-  abstract extractFields(ocrText: string, fieldNames: string[]): Promise<FieldExtractionResult[]>;
+  abstract extractFields(
+    ocrText: string,
+    fields: (string | FieldExtractionRequest)[],
+    documentContext?: string,
+  ): Promise<FieldExtractionResult[]>;
 }

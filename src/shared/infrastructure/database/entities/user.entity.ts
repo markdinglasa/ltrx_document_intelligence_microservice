@@ -1,6 +1,6 @@
-import { USER_TYPE, UserStatus } from '../../../common/app-enums.js';
-import { mainRoleTransform } from '../../../../utils/index.js';
 import { AfterLoad, Column, Entity, JoinColumn, ManyToOne, OneToMany } from 'typeorm';
+import { mainRoleTransform } from '../../../../utils/index.js';
+import { USER_TYPE, UserStatus } from '../../../common/app-enums.js';
 import { ENTITY } from '../models/general-model';
 import AuditTrailEntity from './audit-trail.entity';
 import DocumentEntity from './document.entity';
@@ -100,8 +100,8 @@ export default class UserEntity extends LineEntity {
   @Column({ name: 'BoardResolutionUrl', type: 'text', nullable: true })
   boardResolutionUrl!: string | null;
 
-  @Column({ name: 'RegistryOfDeedId', type: 'varchar', nullable: true })
-  registryOfDeedId!: string | null;
+  @Column({ name: 'LocationId', type: 'varchar', nullable: true })
+  locationId!: string | null;
 
   @Column({ name: 'IsApproved', type: 'bit', nullable: true })
   isApproved!: boolean;
@@ -172,7 +172,7 @@ export default class UserEntity extends LineEntity {
   @ManyToOne(() => RegistryOfDeedEntity, (registryOfDeed) => registryOfDeed.users, {
     eager: false,
   })
-  @JoinColumn({ name: 'RegistryOfDeedId' })
+  @JoinColumn({ name: 'LocationId' })
   location?: RegistryOfDeedEntity;
 
   @OneToMany(() => DocumentEntity, (document) => document.createdByUser, {

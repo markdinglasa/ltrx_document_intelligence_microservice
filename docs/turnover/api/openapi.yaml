@@ -1,0 +1,490 @@
+openapi: 3.0.3
+info:
+  title: LandTrax Document Intelligence Microservice API
+  description: >
+    Asynchronous Document Intelligence and OCR Microservice for the LandTrax Platform.
+    Performs PDF page segregation, OpenCV ID layout contour extraction, AWS Textract OCR,
+    AWS Bedrock Philippine legal document classification, and dynamic structured field extraction.
+  version: 1.0.16
+  contact:
+    name: LandTrax Engineering Team
+    url: https://landtrax.com
+
+servers:
+  - url: http://localhost:5006/api
+    description: Direct Local Microservice Server
+  - url: http://localhost:3000/api
+    description: LandTrax API Gateway Proxy
+  - url: https://ltrxdev.questsrv.com/api
+    description: Development / UAT Gateway
+
+tags:
+  - name: Health & Diagnostics
+    description: Probes and dependency health checks
+  - name: Ingestion & Pipelines
+    description: Asynchronous batch and composite document ingestion
+  - name: Status & Extraction
+    description: Status polling, field extraction, and user override management
+
+paths:
+  /document-int/is-online:
+    get:
+      tags:
+        - Health & Diagnostics
+      summary: Comprehensive Microservice Health & Subsystem Probe
+      description: Validates AWS Textract, AWS Bedrock Nova 2 Lite, MSSQL Database, and BullMQ Redis connections.
+      responses:
+        '200':
+          description: Health telemetry returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OcrHealthResponse'
+
+  /document-int/health:
+    get:
+      tags:
+        - Health & Diagnostics
+      summary: Container Liveness Check
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  timestamp:
+                    type: string
+                    format: date-time
+
+  /document-int/batch:
+    post:
+      tags:
+        - Ingestion & Pipelines
+      summary: Enqueue Discrete Document Batch
+      description: Ingests an array of discrete requirement documents for OCR processing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProcessBatchDto'
+      responses:
+        '202':
+          description: Batch accepted for asynchronous processing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedResponse'
+        '400':
+          description: Validation error
+
+  /document-int/composite:
+    post:
+      tags:
+        - Ingestion & Pipelines
+      summary: Enqueue Composite Multi-Page Document Batch
+      description: Ingests combined multi-page documents for splitting, classification, and segregation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProcessCompositeBatchDto'
+      responses:
+        '202':
+          description: Composite batch accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedResponse'
+        '400':
+          description: Validation error or total file size exceeds 20MB
+
+  /document-int/replacement:
+    post:
+      tags:
+        - Ingestion & Pipelines
+      summary: Enqueue Single Requirement Replacement
+      description: Replaces an unreadable or rejected document without reprocessing other batch files.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProcessReplacementDto'
+      responses:
+        '202':
+          description: Replacement queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedResponse'
+
+  /document-int/status:
+    get:
+      tags:
+        - Status & Extraction
+      summary: Poll Normalized OCR Status
+      description: Returns processing status, reason codes, confidence, and retry capabilities.
+      parameters:
+        - name: documentIds
+          in: query
+          required: true
+          description: Comma-separated list of Document UUIDs
+          schema:
+            type: string
+            example: "d3b07384-d113-4669-9069-b57f8936440e,a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d"
+      responses:
+        '200':
+          description: Array of document status states
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DocumentStatusItem'
+
+  /document-int/fields/{documentId}:
+    get:
+      tags:
+        - Status & Extraction
+      summary: Get Extracted Fields
+      description: Retrieves all active key-value pairs extracted for a document.
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: List of extracted fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtractedFieldsResponse'
+
+  /document-int/fields:
+    patch:
+      tags:
+        - Status & Extraction
+      summary: Update Extracted Field (User Manual Override)
+      description: Updates field value and flags isUserModified=true to prevent automated overwrite.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateFieldDto'
+      responses:
+        '200':
+          description: Field updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+
+  /document-int/document/{documentId}:
+    delete:
+      tags:
+        - Status & Extraction
+      summary: Remove Document OCR Data
+      description: Soft-deletes extracted fields and resets DocumentEntity OCR columns.
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: OCR data removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+
+components:
+  schemas:
+    OcrHealthResponse:
+      type: object
+      properties:
+        isOnline:
+          type: boolean
+          example: true
+        status:
+          type: string
+          example: online
+        version:
+          type: string
+          example: 1.0.16
+        timestamp:
+          type: string
+          format: date-time
+        services:
+          type: object
+          properties:
+            textract:
+              type: object
+              properties:
+                status:
+                  type: string
+                  example: up
+                region:
+                  type: string
+                  example: ap-southeast-1
+            bedrock:
+              type: object
+              properties:
+                status:
+                  type: string
+                  example: up
+                modelId:
+                  type: string
+                  example: global.amazon.nova-2-lite-v1:0
+            database:
+              type: object
+              properties:
+                status:
+                  type: string
+                  example: up
+            queue:
+              type: object
+              properties:
+                status:
+                  type: string
+                  example: up
+
+    AcceptedResponse:
+      type: object
+      properties:
+        accepted:
+          type: boolean
+          example: true
+        queuedCount:
+          type: integer
+          example: 1
+        message:
+          type: string
+          example: Batch accepted for asynchronous OCR processing
+
+    ProcessBatchDto:
+      type: object
+      required:
+        - transactionId
+        - userId
+        - documents
+      properties:
+        transactionId:
+          type: string
+          example: "TRX-2026-0001"
+        userId:
+          type: string
+          example: "USR-8888"
+        serviceId:
+          type: string
+          nullable: true
+          example: "SRV-TITLE-TRANSFER"
+        transactionServiceId:
+          type: string
+          nullable: true
+        documents:
+          type: array
+          items:
+            $ref: '#/components/schemas/BatchDocumentItem'
+
+    BatchDocumentItem:
+      type: object
+      required:
+        - documentId
+        - s3Key
+        - fileName
+        - fileSize
+        - fileType
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        s3Key:
+          type: string
+          example: "transactions/TRX-01/title.pdf"
+        fileName:
+          type: string
+          example: "title.pdf"
+        fileSize:
+          type: integer
+          example: 2048500
+        fileType:
+          type: string
+          example: "application/pdf"
+        requirementId:
+          type: string
+          nullable: true
+
+    ProcessCompositeBatchDto:
+      type: object
+      required:
+        - transactionId
+        - userId
+      properties:
+        transactionId:
+          type: string
+          example: "TRX-2026-0001"
+        userId:
+          type: string
+          example: "USR-8888"
+        serviceId:
+          type: string
+          nullable: true
+        files:
+          type: array
+          items:
+            type: object
+            required:
+              - s3Key
+              - fileName
+              - fileSize
+              - fileType
+            properties:
+              s3Key:
+                type: string
+              fileName:
+                type: string
+              fileSize:
+                type: integer
+              fileType:
+                type: string
+
+    ProcessReplacementDto:
+      type: object
+      required:
+        - documentId
+        - requirementId
+        - transactionId
+        - userId
+        - s3Key
+        - fileName
+        - fileSize
+        - fileType
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        requirementId:
+          type: string
+          format: uuid
+        transactionId:
+          type: string
+        userId:
+          type: string
+        s3Key:
+          type: string
+        fileName:
+          type: string
+        fileSize:
+          type: integer
+        fileType:
+          type: string
+
+    UpdateFieldDto:
+      type: object
+      required:
+        - documentId
+        - fieldName
+        - userId
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        fieldName:
+          type: string
+          example: "Title Number"
+        value:
+          type: string
+          nullable: true
+          example: "T-584920-CORRECTED"
+        userId:
+          type: string
+
+    DocumentStatusItem:
+      type: object
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [OCR - Processing, OCR - Success, OCR Not Readable, OCR Processing Failed]
+          example: "OCR - Success"
+        reasonCode:
+          type: string
+          nullable: true
+        confidence:
+          type: number
+          format: float
+          example: 94.5
+        failedReason:
+          type: string
+          nullable: true
+        canReplace:
+          type: boolean
+          example: false
+        canRetry:
+          type: boolean
+          example: false
+        processedDate:
+          type: string
+          format: date-time
+          nullable: true
+
+    ExtractedFieldsResponse:
+      type: object
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        fields:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                format: uuid
+              field:
+                type: string
+                example: "Title Number"
+              value:
+                type: string
+                nullable: true
+                example: "T-584920"
+              confidence:
+                type: number
+                format: float
+                example: 98.2
+              isUserModified:
+                type: boolean
+                example: false
+              placeholder:
+                type: string
+                nullable: true

@@ -1,4 +1,4 @@
-import { AfterLoad, Column, Entity, JoinColumn, ManyToOne, OneToMany } from 'typeorm';
+import { AfterLoad, Column, Entity, Index, JoinColumn, ManyToOne, OneToMany } from 'typeorm';
 import { Entities } from '../models/general.model';
 import { LineEntity } from './general.entity';
 import RequirementEntity from './requirement.entity';
@@ -9,7 +9,7 @@ import ExtractedFieldEntity from './extracted-field.entity.js';
 
 @Entity(Entities.DOCUMENT)
 export default class DocumentEntity extends LineEntity {
-  @Column({ name: 'FileURL', type: 'varchar', length: 500, nullable: false })
+  @Column({ name: 'FileURL', type: 'nvarchar', nullable: false })
   fileURL!: string;
 
   @Column({ name: 'Category', type: 'varchar', length: 255, nullable: false })
@@ -21,7 +21,11 @@ export default class DocumentEntity extends LineEntity {
   @Column({ name: 'FileSize', type: 'bigint', nullable: false })
   fileSize!: number;
 
-  @Column({ name: 'OriginalFileName', type: 'varchar', length: 255, nullable: true })
+  @Index('IX_Document_ContentHash')
+  @Column({ name: 'ContentHash', type: 'varchar', length: 64, nullable: true })
+  contentHash?: string | null;
+
+  @Column({ name: 'OriginalFileName', type: 'nvarchar', nullable: true })
   originalFileName?: string;
 
   @Column({ name: 'TransactionId', type: 'varchar', nullable: true })
@@ -59,7 +63,7 @@ export default class DocumentEntity extends LineEntity {
   @Column({ name: 'OCRConfidence', type: 'decimal', precision: 5, scale: 2, nullable: false })
   ocrConfidence!: number;
 
-  @Column({ name: 'OCRProcessFailedReason', type: 'varchar', length: 255, nullable: true })
+  @Column({ name: 'OCRProcessFailedReason', type: 'nvarchar', nullable: true })
   ocrProcessFailedReason!: string | null;
 
   @Column({ name: 'OCRProcessedDate', type: 'datetime', nullable: false })
@@ -70,6 +74,12 @@ export default class DocumentEntity extends LineEntity {
 
   @Column({ name: 'ClassificationTier', type: 'varchar', length: 10, nullable: true })
   classificationTier?: 'HIGH' | 'MEDIUM' | 'LOW' | null;
+
+  @Column({ name: 'ClassificationReviewStatus', type: 'varchar', length: 30, nullable: true })
+  classificationReviewStatus?: 'AUTO_ACCEPTED' | 'MANUAL_REVIEW' | 'UNREADABLE' | 'PINNED' | null;
+
+  @Column({ name: 'ClassificationReviewReason', type: 'nvarchar', nullable: true })
+  classificationReviewReason?: string | null;
 
   // these fields are not extracted-fields entity as child-records
   // @Column({ name: 'OCRExtractedField', type: 'varchar', length: 255, nullable: true })

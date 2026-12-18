@@ -3,26 +3,78 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 import {
+  computeTokenOverlapRatio,
+  matchesDocumentAlias,
+  tokenizeText,
+} from '../../../domains/classification/constants/document-aliases.js';
+import {
   ClassificationContext,
   ClassificationResult,
+  FieldExtractionRequest,
   FieldExtractionResult,
   IBedrockService,
   MultiPageGroupResult,
   RequirementCandidate,
 } from './bedrock.service.abstract.js';
-import {
-  computeTokenOverlapRatio,
-  matchesDocumentAlias,
-  tokenizeText,
-} from '../../../domains/classification/constants/document-aliases.js';
 
 export type {
   ClassificationContext,
   ClassificationResult,
+  FieldExtractionRequest,
   FieldExtractionResult,
   MultiPageGroupResult,
   RequirementCandidate,
 };
+
+export type BedrockModelFamily = 'nova' | 'claude';
+
+export function isBedrockInferenceProfile(modelId: string): boolean {
+  const normalizedModelId = modelId.trim().toLowerCase();
+
+  return (
+    normalizedModelId.startsWith('global.') ||
+    normalizedModelId.startsWith('us.') ||
+    normalizedModelId.startsWith('eu.') ||
+    normalizedModelId.startsWith('jp.') ||
+    normalizedModelId.startsWith('apac.') ||
+    normalizedModelId.includes(':inference-profile/')
+  );
+}
+
+export function getBedrockModelFamily(modelId: string): BedrockModelFamily {
+  const normalizedModelId = modelId.trim().toLowerCase();
+
+  if (normalizedModelId.includes('nova')) {
+    return 'nova';
+  }
+
+  if (normalizedModelId.includes('anthropic.claude')) {
+    return 'claude';
+  }
+
+  throw new Error(
+    `Unsupported Bedrock model '${modelId}'. Supported model families are Amazon Nova and Anthropic Claude.`,
+  );
+}
+
+export function validateBedrockModelId(modelId: string): void {
+  const normalizedModelId = modelId.trim().toLowerCase();
+
+  if (normalizedModelId === 'amazon.nova-2-lite-v1:0') {
+    throw new Error(
+      'Bare Nova 2 Lite model ID is not supported for this runtime. Use global.amazon.nova-2-lite-v1:0 or an approved inference-profile ARN.',
+    );
+  }
+}
+
+export function isNonRetryableBedrockError(error: unknown): boolean {
+  const candidate = error as {
+    name?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+
+  return candidate?.$metadata?.httpStatusCode === 400 || candidate?.name === 'ValidationException';
+}
 
 function isNullOrUndefined(field: { value: string | null }): string | null {
   return field.value === null ? null : String(field.value).trim();
@@ -33,6 +85,7 @@ export class BedrockService extends IBedrockService {
   private readonly logger = new Logger(BedrockService.name);
   private readonly bedrockClient: BedrockRuntimeClient;
   private readonly modelId: string;
+  private readonly modelFamily: BedrockModelFamily;
 
   constructor(private readonly configService: ConfigService) {
     super();
@@ -54,8 +107,10 @@ export class BedrockService extends IBedrockService {
 
     this.bedrockClient = new BedrockRuntimeClient(clientConfig);
     this.modelId =
-      this.configService.get<string>('aws.bedrock.modelId') ||
-      'anthropic.claude-3-sonnet-20240229-v1:0';
+      this.configService.get<string>('aws.bedrock.modelId') || 'global.amazon.nova-2-lite-v1:0';
+    validateBedrockModelId(this.modelId);
+    this.modelFamily = getBedrockModelFamily(this.modelId);
+    this.logger.log(`Configured Bedrock model family: ${this.modelFamily}`);
   }
 
   /**
@@ -188,27 +243,27 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
 
   private normalizeCandidates(
     candidates: (RequirementCandidate | string)[],
-  ): { name: string; code?: string; guideline?: string }[] {
+  ): { name: string; guideline?: string; description?: string }[] {
     return candidates.map((c) => {
       if (typeof c === 'string') {
         return { name: c.trim() };
       }
       return {
         name: c.name.trim(),
-        code: c.code?.trim(),
-        guideline: c.prompt?.trim() || c.description?.trim(),
+        guideline: c.prompt?.trim(),
+        description: c.description?.trim(),
       };
     });
   }
 
   private formatCandidateList(
-    candidates: { name: string; code?: string; guideline?: string }[],
+    candidates: { name: string; guideline?: string; description?: string }[],
   ): string {
     return candidates
       .map((c, index) => {
         let desc = `${index + 1}. Category: "${c.name}"`;
-        if (c.code) {
-          desc += ` (Code: ${c.code})`;
+        if (c.description) {
+          desc += `\n   Description: ${c.description}`;
         }
         if (c.guideline) {
           desc += `\n   Identification Guidelines & Cues: ${c.guideline}`;
@@ -219,11 +274,19 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
   }
 
   private formatContextSection(context?: ClassificationContext): string {
-    if (!context?.buyerName && !context?.sellerName && !context?.applicantName) {
+    if (
+      !context?.buyerName &&
+      !context?.sellerName &&
+      !context?.applicantName &&
+      !context?.fileName
+    ) {
       return '';
     }
 
     const lines: string[] = ['\n--- TRANSACTION PARTIES CONTEXT & DISAMBIGUATION ---'];
+    if (context.fileName) {
+      lines.push(`- Source Document File Name: ${context.fileName}`);
+    }
     if (context.buyerName || context.applicantName) {
       lines.push(`- Buyer / Applicant: ${context.buyerName || context.applicantName}`);
     }
@@ -237,30 +300,21 @@ Respond STRICTLY in the following JSON format without any markdown or extra text
     lines.push(`
 CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
 - When encountering Philippine Government Identification cards (e.g. Passport, Driver License, UMID, PhilSys, SSS, PRC, Postal ID) or pages containing specimen signatures:
-  1. Carefully inspect the person's name on the ID/signatures.
-  2. If the ID or signature belongs to the Buyer / Applicant, classify it under the Buyer ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Buyer").
-  3. If the ID or signature belongs to the Seller / Vendor, classify it under the Seller ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Seller").
-  4. DO NOT mark a Buyer or Seller government ID as "Unclassified", "OTHER_FILES", or "UNCATEGORIZED" if corresponding Buyer/Seller ID requirements exist in the Allowed Document Categories.`);
+  1. Inspect the source file name and person's name on the ID/signatures.
+  2. If the source file name or text indicates "Buyer" (e.g. "Valid ID (Buyer)", "Buyer ID"), classify it under the Buyer ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Buyer").
+  3. If the source file name or text indicates "Seller" (e.g. "Valid ID (Seller)", "Seller ID"), classify it under the Seller ID requirement (e.g. "2 Valid Government Issued-ID with 3 original specimen signatures of Seller").
+  4. If the person's name matches Buyer / Applicant, classify under Buyer ID requirement. If it matches Seller / Vendor, classify under Seller ID requirement.
+  5. DO NOT mark a Buyer or Seller government ID as "Unclassified", "OTHER_FILES", or "UNCATEGORIZED" if corresponding Buyer/Seller ID requirements exist in the Allowed Document Categories.`);
 
     return lines.join('\n') + '\n';
   }
-
-  private matchCandidateName(
-    returnedName: string,
-    candidates: { name: string; code?: string; guideline?: string }[],
-  ): string {
-    const clean = returnedName.trim();
-    const lower = clean.toLowerCase();
-
-    // 1. Exact match
+  private findExactMatch(
+    lower: string,
+    candidates: { name: string; guideline?: string }[],
+  ): string | null {
     const exact = candidates.find((c) => c.name.toLowerCase() === lower);
     if (exact) return exact.name;
 
-    // 2. Code match (e.g. if Bedrock returned the code or "Code: Name")
-    const byCode = candidates.find((c) => c.code && lower.includes(c.code.toLowerCase()));
-    if (byCode) return byCode.name;
-
-    // 3. Slash-separated component match (e.g., "Transfer Certificate of Title" matches "CTC of Original Certificate of Title / Condominium Certificate of Title / Transfer Certificate of Title")
     for (const c of candidates) {
       if (c.name.includes('/')) {
         const parts = c.name.split('/').map((p) => p.trim().toLowerCase());
@@ -269,35 +323,48 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
         }
       }
     }
+    return null;
+  }
 
-    // 4. Substring match
-    const bySubstring = candidates.find(
-      (c) => lower.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(lower),
-    );
-    if (bySubstring) return bySubstring.name;
+  private findTokenOverlapMatch(
+    clean: string,
+    candidates: { name: string; guideline?: string }[],
+  ): string | null {
+    const returnedTokens = tokenizeText(clean);
+    if (returnedTokens.size === 0) return null;
 
-    // 5. Philippine Document Alias / Acronym match (e.g., "CTC", "DOAS", "SPA", "TCT", "CCT")
+    let bestCandidate: { name: string; score: number } | null = null;
+    for (const c of candidates) {
+      const candidateTokens = tokenizeText(c.name);
+      const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
+      if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
+        bestCandidate = { name: c.name, score };
+      }
+    }
+    return bestCandidate ? bestCandidate.name : null;
+  }
+
+  private matchCandidateName(
+    returnedName: string,
+    candidates: { name: string; guideline?: string }[],
+  ): string {
+    const clean = returnedName.trim();
+    const lower = clean.toLowerCase();
+
+    // 1 & 2. Exact match & Slash-separated component match
+    const exactOrPartial = this.findExactMatch(lower, candidates);
+    if (exactOrPartial) return exactOrPartial;
+
+    // 3. Philippine Document Alias / Acronym match
     for (const c of candidates) {
       if (matchesDocumentAlias(clean, c.name)) {
         return c.name;
       }
     }
 
-    // 6. Word Token Overlap Scoring (handles word reordering e.g., "Notarized Deed of Absolute Sale")
-    const returnedTokens = tokenizeText(clean);
-    if (returnedTokens.size > 0) {
-      let bestCandidate: { name: string; score: number } | null = null;
-      for (const c of candidates) {
-        const candidateTokens = tokenizeText(c.name);
-        const score = computeTokenOverlapRatio(returnedTokens, candidateTokens);
-        if (score >= 0.5 && (!bestCandidate || score > bestCandidate.score)) {
-          bestCandidate = { name: c.name, score };
-        }
-      }
-      if (bestCandidate) {
-        return bestCandidate.name;
-      }
-    }
+    // 4. Word Token Overlap Scoring (handles safe word reordering)
+    const tokenMatch = this.findTokenOverlapMatch(clean, candidates);
+    if (tokenMatch) return tokenMatch;
 
     return clean;
   }
@@ -307,14 +374,33 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
    * @param ocrText The text extracted from the document
    * @param field The fields to extract
    */
-  async extractFields(ocrText: string, field: string[]): Promise<FieldExtractionResult[]> {
+  async extractFields(
+    ocrText: string,
+    fields: (string | FieldExtractionRequest)[],
+    documentContext?: string,
+  ): Promise<FieldExtractionResult[]> {
     this.logger.log('Extracting fields using Bedrock');
 
-    const prompt = `You are an AI data extractor. Extract the following fields from the document text: ${field.join(', ')}.
+    const fieldNames = fields.map((f) => (typeof f === 'string' ? f : f.name));
+    const fieldDescriptions = fields
+      .filter((f): f is FieldExtractionRequest => typeof f !== 'string' && !!f.description)
+      .map((f) => `- ${f.name}: ${f.description}`)
+      .join('\n    ');
+
+    const contextSection = documentContext
+      ? `\n    Context about this document:\n    ${documentContext}\n`
+      : '';
+    const fieldDescriptionsSection = fieldDescriptions
+      ? `\n    Field Guidelines:\n    ${fieldDescriptions}\n`
+      : '';
+
+    const prompt = `You are an AI data extractor. Extract the following fields from the document text: ${fieldNames.join(', ')}.
     If a field is not found in the text, its value should be null.
-    
+    ${contextSection}${fieldDescriptionsSection}
     Document text:
     ${ocrText}
+    
+    IMPORTANT: Use the EXACT "Field Name" strings provided above in your JSON keys. Do not alter, abbreviate, or omit punctuation from the field names.
     
     Respond STRICTLY in the following JSON format without any markdown or extra text:
     {
@@ -343,9 +429,11 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
           .filter((f: { field: string; fieldName: string }) => f.field.length > 0);
       }
       return [];
-    } catch (error) {
-      this.logger.error('Error extracting fields', error);
-      throw error;
+    } catch (error: any) {
+      this.logger.warn(
+        `Failed to extract fields from document via Bedrock: ${error?.message || error}. Proceeding with empty fields.`,
+      );
+      return [];
     }
   }
 
@@ -353,17 +441,23 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
    * Internal method to invoke Bedrock model and parse JSON.
    */
   private async _invokeModel(prompt: string): Promise<any> {
-    const payload = {
-      anthropic_version: 'bedrock-2023-05-31',
-      max_tokens: 1000,
-      messages: [
-        {
-          role: 'user',
-          content: [{ type: 'text', text: prompt }],
-        },
-      ],
-      temperature: 0,
-    };
+    const payload =
+      this.modelFamily === 'nova'
+        ? {
+            messages: [{ role: 'user', content: [{ text: prompt }] }],
+            inferenceConfig: { maxTokens: 1000, temperature: 0 },
+          }
+        : {
+            anthropic_version: 'bedrock-2023-05-31',
+            max_tokens: 1000,
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'text', text: prompt }],
+              },
+            ],
+            temperature: 0,
+          };
 
     const command = new InvokeModelCommand({
       modelId: this.modelId,
@@ -376,13 +470,107 @@ CRITICAL ID & SPECIMEN SIGNATURE DISAMBIGUATION RULES:
     const responseBody = new TextDecoder().decode(response.body);
     const parsedBody = JSON.parse(responseBody);
 
-    const textContent = parsedBody.content?.[0]?.text || '';
-    // SONARQUBE ISSUE: Simplify this regular expression to reduce its runtime, as it has super-linear performance due to backtracking.sonarqube(typescript:S8786)
-    const jsonMatch = textContent.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      return JSON.parse(jsonMatch[0]);
+    const textContent =
+      this.modelFamily === 'nova'
+        ? parsedBody.output?.message?.content?.find((content: { text?: string }) => content.text)
+            ?.text || ''
+        : parsedBody.content?.[0]?.text || '';
+
+    if (!textContent) {
+      throw new Error(`Bedrock ${this.modelFamily} response did not contain text content`);
     }
 
-    return JSON.parse(textContent);
+    return extractJsonFromText(textContent);
+  }
+}
+
+/**
+ * Safely extracts and parses JSON from raw LLM output text.
+ * Handles markdown code fences, balanced brace/bracket tracking (avoiding
+ * greedy regex trapping of trailing commentary/braces), and trailing comma cleanup.
+ */
+
+function updateJsonBoundsState(
+  char: string,
+  state: { depth: number; inString: boolean; isEscaped: boolean },
+  openChar: string,
+  closeChar: string,
+) {
+  if (state.inString) {
+    if (state.isEscaped) {
+      state.isEscaped = false;
+    } else if (char === '\\') {
+      state.isEscaped = true;
+    } else if (char === '"') {
+      state.inString = false;
+    }
+  } else if (char === '"') {
+    state.inString = true;
+  } else if (char === openChar) {
+    state.depth++;
+  } else if (char === closeChar) {
+    state.depth--;
+  }
+}
+
+function findJsonBounds(cleaned: string, startIndex: number, isObject: boolean): number {
+  const openChar = isObject ? '{' : '[';
+  const closeChar = isObject ? '}' : ']';
+  const state = { depth: 0, inString: false, isEscaped: false };
+
+  for (let i = startIndex; i < cleaned.length; i++) {
+    const char = cleaned[i];
+    updateJsonBoundsState(char, state, openChar, closeChar);
+
+    if (!state.inString && char === closeChar && state.depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function extractJsonFromText(text: string): any {
+  if (!text?.trim()) {
+    throw new Error('Empty text received from LLM');
+  }
+
+  let cleaned = text.trim();
+
+  // 1. Strip markdown code fences if present (```json ... ``` or ``` ...)
+  const codeBlockMatch = new RegExp(/```(?:json)?\s*([\s\S]*?)\s*```/i).exec(cleaned);
+  if (codeBlockMatch?.[1]) {
+    cleaned = codeBlockMatch[1].trim();
+  }
+
+  // 2. Locate the first '{' or '['
+  const firstBrace = cleaned.indexOf('{');
+  const firstBracket = cleaned.indexOf('[');
+  let startIndex = -1;
+  let isObject = true;
+
+  if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
+    startIndex = firstBrace;
+  } else if (firstBracket !== -1) {
+    startIndex = firstBracket;
+    isObject = false;
+  }
+
+  if (startIndex === -1) {
+    return JSON.parse(cleaned);
+  }
+
+  // 3. Scan forward with brace/bracket counting, skipping string literals and escape sequences
+  const endIndex = findJsonBounds(cleaned, startIndex, isObject);
+
+  const jsonCandidate =
+    endIndex === -1 ? cleaned.substring(startIndex) : cleaned.substring(startIndex, endIndex + 1);
+
+  // 4. Try parsing extracted balanced slice
+  try {
+    return JSON.parse(jsonCandidate);
+  } catch {
+    // 5. Cleanup trailing commas before closing braces/brackets and retry
+    const sanitized = jsonCandidate.replace(/,\s*([}\]])/g, '$1');
+    return JSON.parse(sanitized);
   }
 }

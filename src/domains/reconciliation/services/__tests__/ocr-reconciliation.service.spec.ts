@@ -4,7 +4,9 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { OCR_BATCH_QUEUE, OCR_PROCESSING_QUEUE } from '../../../../shared/common/ocr-enums.js';
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
 import TransactionServiceEntity from '../../../../shared/infrastructure/database/entities/transaction-service.entity.js';
+import { ParentOcrCompletionService } from '../../../queue/services/parent-ocr-completion.service.js';
 import { OcrReconciliationService } from '../ocr-reconciliation.service.js';
+import { CronManagementService } from '../../../../shared/cron/cron-management.service.js';
 
 describe('OcrReconciliationService', () => {
   let service: OcrReconciliationService;
@@ -12,6 +14,7 @@ describe('OcrReconciliationService', () => {
   let mockProcessingQueue: any;
   let mockDocumentRepo: any;
   let mockTransactionServiceRepo: any;
+  let mockParentOcrCompletionService: any;
 
   beforeEach(async () => {
     mockBatchQueue = {
@@ -30,6 +33,21 @@ describe('OcrReconciliationService', () => {
     mockTransactionServiceRepo = {
       findOne: jest.fn().mockResolvedValue({ id: 'tx-srv-1', serviceId: 'srv-100' }),
     };
+    mockParentOcrCompletionService = {
+      completeParentIfReady: jest.fn().mockResolvedValue({ state: 'NO_CHILDREN', childCount: 0 }),
+    };
+
+    const mockCronQueue = {
+      add: jest.fn(),
+      getRepeatableJobs: jest.fn().mockResolvedValue([]),
+      removeRepeatableByKey: jest.fn(),
+    };
+
+    const mockCronManagementService = {
+      registerCronJob: jest.fn().mockResolvedValue(undefined),
+      isCronJobPaused: jest.fn().mockResolvedValue(false),
+      recordLastExecution: jest.fn().mockResolvedValue(undefined),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -37,7 +55,13 @@ describe('OcrReconciliationService', () => {
         { provide: getQueueToken(OCR_BATCH_QUEUE), useValue: mockBatchQueue },
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockProcessingQueue },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocumentRepo },
-        { provide: getRepositoryToken(TransactionServiceEntity), useValue: mockTransactionServiceRepo },
+        {
+          provide: getRepositoryToken(TransactionServiceEntity),
+          useValue: mockTransactionServiceRepo,
+        },
+        { provide: ParentOcrCompletionService, useValue: mockParentOcrCompletionService },
+        { provide: getQueueToken('ocr-reconciliation'), useValue: mockCronQueue },
+        { provide: CronManagementService, useValue: mockCronManagementService },
       ],
     }).compile();
 
@@ -128,6 +152,53 @@ describe('OcrReconciliationService', () => {
       expect(mockProcessingQueue.add).toHaveBeenCalledTimes(1);
     });
 
+    it('finalizes a composite parent with terminal children instead of re-enqueuing it', async () => {
+      mockDocumentRepo.find.mockResolvedValueOnce([
+        {
+          id: 'doc-completed-parent',
+          transactionId: 'tx-1',
+          category: 'COMPOSITE',
+          userId: 'user-1',
+          fileURL: 'transactions/tx-1/composite.pdf',
+          notes: 'OCR - Processing',
+        },
+      ]);
+      mockParentOcrCompletionService.completeParentIfReady.mockResolvedValueOnce({
+        state: 'WARNING',
+        childCount: 2,
+      });
+
+      const result = await service.reconcilePendingDocuments(15, 50);
+
+      expect(result).toEqual({ scanned: 1, enqueuedBatch: 0, enqueuedSingle: 0, skipped: 1 });
+      expect(mockBatchQueue.add).not.toHaveBeenCalled();
+      expect(mockParentOcrCompletionService.completeParentIfReady).toHaveBeenCalledWith(
+        expect.objectContaining({ parentDocumentId: 'doc-completed-parent' }),
+      );
+    });
+
+    it('does not re-enqueue a composite parent while child OCR is active', async () => {
+      mockDocumentRepo.find.mockResolvedValueOnce([
+        {
+          id: 'doc-active-parent',
+          transactionId: 'tx-1',
+          category: 'COMPOSITE',
+          userId: 'user-1',
+          fileURL: 'transactions/tx-1/composite.pdf',
+          notes: 'OCR - Processing',
+        },
+      ]);
+      mockParentOcrCompletionService.completeParentIfReady.mockResolvedValueOnce({
+        state: 'PENDING',
+        childCount: 1,
+      });
+
+      const result = await service.reconcilePendingDocuments(15, 50);
+
+      expect(result).toEqual({ scanned: 1, enqueuedBatch: 0, enqueuedSingle: 0, skipped: 1 });
+      expect(mockBatchQueue.add).not.toHaveBeenCalled();
+    });
+
     it('should skip and mark permanently failed when retry count reaches max (3)', async () => {
       const maxRetriedDoc = {
         id: 'doc-fail-1',
@@ -152,21 +223,6 @@ describe('OcrReconciliationService', () => {
           notes: 'OCR - Failed (Max retries exceeded)',
         }),
       );
-    });
-  });
-
-  describe('handleCron', () => {
-    it('should execute cron run and return result', async () => {
-      mockDocumentRepo.find.mockResolvedValueOnce([]);
-
-      const result = await service.handleCron();
-
-      expect(result).toEqual({
-        scanned: 0,
-        enqueuedBatch: 0,
-        enqueuedSingle: 0,
-        skipped: 0,
-      });
     });
   });
 });

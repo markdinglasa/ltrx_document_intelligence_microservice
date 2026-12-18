@@ -123,6 +123,12 @@ export function generateFileNameFromFormat(
       context.documentName || context.requirementName || originalNameWithoutExt,
     );
   }
+
+  // Defensively cap the filename segment to 150 characters
+  if (fileName.length > 150) {
+    fileName = trimUnderscores(fileName.slice(0, 150));
+  }
+
   const uniqueSuffix = randomUUID().slice(0, 8);
   fileName = `${fileName}_${uniqueSuffix}`;
 

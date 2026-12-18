@@ -13,6 +13,8 @@ export interface LogClassificationParams {
   confidence?: number | null;
   confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW' | null;
   resolutionMethod?: string | null;
+  evidenceCategory?: string | null;
+  preprocessingApplied?: boolean;
   aiRawResponse?: string | null;
   wasRerouted?: boolean;
   rerouteReason?: string | null;
@@ -28,13 +30,14 @@ export class ClassificationAuditService {
     private readonly auditRepo: Repository<ClassificationAuditEntity>,
   ) {}
 
-  async logClassification(data: LogClassificationParams): Promise<ClassificationAuditEntity | null> {
+  async logClassification(
+    data: LogClassificationParams,
+  ): Promise<ClassificationAuditEntity | null> {
     try {
       const confidence = typeof data.confidence === 'number' ? data.confidence : null;
       const confidenceTier =
-        data.confidenceTier || (confidence !== null ? getConfidenceTier(confidence) : null);
-      const requiresManualReview =
-        data.requiresManualReview ?? (confidenceTier === 'LOW');
+        data.confidenceTier || (confidence === null ? null : getConfidenceTier(confidence));
+      const requiresManualReview = data.requiresManualReview ?? confidenceTier === 'LOW';
 
       const audit = this.auditRepo.create({
         documentId: data.documentId || null,
@@ -45,6 +48,8 @@ export class ClassificationAuditService {
         confidence,
         confidenceTier,
         resolutionMethod: data.resolutionMethod || null,
+        evidenceCategory: data.evidenceCategory || null,
+        preprocessingApplied: Boolean(data.preprocessingApplied),
         aiRawResponse: data.aiRawResponse || null,
         wasRerouted: Boolean(data.wasRerouted),
         rerouteReason: data.rerouteReason || null,

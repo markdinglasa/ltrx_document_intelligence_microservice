@@ -60,6 +60,142 @@ describe('ClassificationService', () => {
   });
 
   describe('classifyDocument', () => {
+    it('does not assign a requirement to the unreadable scan fixture', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_RECEIPT,
+            requirementCode: 'RPT',
+            name: 'Latest Real Property Tax Receipts',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Latest Real Property Tax Receipts',
+        confidence: 1,
+      });
+
+      const result = await service.classifyDocument(
+        '[NEGATIVE TEST FILE - SIMULATED UNREADABLE SCAN]\n01101001\n01110010\n00100000\n01110100\n01101000\n01101001',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 89.78 },
+      );
+
+      expect(result?.requirementId).toBeNull();
+      expect(result?.requiresManualReview).toBe(true);
+      expect(result?.confidenceTier).toBe('LOW');
+      expect(result?.reviewReason).toContain('LOW_OCR_QUALITY');
+    });
+
+    it('does not assign a requirement when OCR has insufficient evidence for the model suggestion', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_RECEIPT,
+            requirementCode: 'RPT',
+            name: 'Latest Real Property Tax Receipts',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Latest Real Property Tax Receipts',
+        confidence: 0.99,
+      });
+
+      const result = await service.classifyDocument(
+        'This text contains no document identifiers or requirement terms.',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95 },
+      );
+
+      expect(result?.requirementId).toBeNull();
+      expect(result?.requiresManualReview).toBe(true);
+      expect(result?.reviewReason).toContain('WEAK_ID_EVIDENCE');
+    });
+
+    it('accepts a readable UMID as a government-ID requirement even when the requirement label is absent from OCR', async () => {
+      const buyerIdRequirement = '6045E1E9-D39D-42BD-B2F8-E9BC482F6D17';
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: buyerIdRequirement,
+            name: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer',
+        confidence: 0.94,
+      });
+
+      const result = await service.classifyDocument(
+        'REPUBLIC OF THE PHILIPPINES\nUnified Multi-Purpose ID\nUMID\nCRN-0111-0348138-9\nLYDIA CALIPUSAN',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 93, applicantName: 'Lydia Calipusan' },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: buyerIdRequirement,
+          requiresManualReview: false,
+          evidenceScore: expect.any(Number),
+        }),
+      );
+      expect(result?.evidenceScore).toBeGreaterThanOrEqual(0.5);
+    });
+
+    it('keeps a government ID in manual review when Buyer and Seller ID requirements exist but the holder does not match the selected party', async () => {
+      const buyerIdRequirement = '6045E1E9-D39D-42BD-B2F8-E9BC482F6D17';
+      const sellerIdRequirement = 'B26AE45C-F39D-42BD-B2F8-E9BC482F6D18';
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: buyerIdRequirement,
+            name: 'Valid Government Issued ID of Buyer',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: sellerIdRequirement,
+            name: 'Valid Government Issued ID of Seller',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Valid Government Issued ID of Buyer',
+        confidence: 0.96,
+      });
+
+      const result = await service.classifyDocument(
+        'SOCIAL SECURITY SYSTEM\nMARIA SANTOS\nSSS ID 33-9883994-8',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95, applicantName: 'Juan Dela Cruz' },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: null,
+          requiresManualReview: true,
+          reviewReason: expect.stringContaining('PARTY_IDENTITY_UNVERIFIED'),
+        }),
+      );
+    });
+
     it('should fetch candidates from ServiceChecklistEntity with prompt guidelines and classify text', async () => {
       mockServiceChecklistRepo.find.mockResolvedValueOnce([
         {
@@ -102,6 +238,10 @@ describe('ClassificationService', () => {
         confidenceTier: 'HIGH',
         resolutionMethod: 'EXACT_MATCH',
         requiresManualReview: false,
+        reviewReason: '',
+        qualityScore: 1,
+        evidenceScore: 0.75,
+        evidenceCategory: 'REQUIREMENT_TEXT',
       });
 
       expect(mockBedrockService.classifyDocument).toHaveBeenCalledWith(
@@ -110,17 +250,91 @@ describe('ClassificationService', () => {
           expect.objectContaining({
             id: MOCK_REQ_ID_1,
             name: 'Deed of Absolute Sale (notarized)',
-            code: 'TTR-REQ-003',
             prompt: 'Custom prompt for Deed of Sale',
           }),
           expect.objectContaining({
             id: MOCK_REQ_ID_2,
             name: 'Transfer Certificate of Title',
-            code: 'TTR-REQ-001',
             prompt: expect.stringContaining('Land Registration Authority'),
           }),
         ]),
         undefined,
+      );
+    });
+
+    it.each([
+      ['UMID', 'Unified Multi-Purpose ID'],
+      ['SSS', 'Social Security System'],
+      ['GSIS', 'GSIS ID'],
+      ['PhilHealth', 'PhilHealth ID'],
+      ['PhilSys', 'Philippine Identification Card'],
+      ['National ID', 'National ID'],
+      ['driver license', "Driver's License"],
+      ['passport', 'Passport'],
+      ['PRC', 'Professional Regulation Commission'],
+      ['postal', 'Postal ID'],
+      ['voter', 'Voter ID'],
+      ['TIN', 'TIN ID'],
+    ])('accepts %s issuer evidence for a generic government-ID requirement', async (_family, cue) => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_ID_1,
+            name: 'Valid Government Issued ID',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Valid Government Issued ID',
+        confidence: 0.94,
+      });
+
+      const result = await service.classifyDocument(
+        `REPUBLIC OF THE PHILIPPINES\\n${cue}\\nCARD HOLDER NAME`,
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95 },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: MOCK_REQ_ID_1,
+          requiresManualReview: false,
+          evidenceCategory: 'GOVERNMENT_ID',
+        }),
+      );
+    });
+
+    it('auto-classifies a Seller government-ID requirement with soft party review flag', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_ID_1,
+            name: 'Valid Government Issued ID of Seller',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyDocument.mockResolvedValueOnce({
+        requirementName: 'Valid Government Issued ID of Seller',
+        confidence: 0.98,
+      });
+
+      const result = await service.classifyDocument(
+        'SOCIAL SECURITY SYSTEM\\nMARIA SANTOS\\nSSS ID 33-9883994-8',
+        MOCK_SERVICE_ID,
+        { ocrConfidence: 95, sellerName: 'Maria Santos' },
+      );
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          requirementId: MOCK_REQ_ID_1,
+          requiresManualReview: false,
+        }),
       );
     });
 
@@ -145,7 +359,11 @@ describe('ClassificationService', () => {
       });
 
       const context = { buyerName: 'Juan Dela Cruz', sellerName: 'Maria Santos' };
-      const result = await service.classifyDocument('PASSPORT: Juan Dela Cruz...', MOCK_SERVICE_ID, context);
+      const result = await service.classifyDocument(
+        '2 Valid Government Issued-ID with 3 original specimen signatures of Buyer: Juan Dela Cruz',
+        MOCK_SERVICE_ID,
+        context,
+      );
 
       expect(result?.requirementId).toBe(mockBuyerId);
       expect(mockBedrockService.classifyDocument).toHaveBeenCalledWith(
@@ -172,7 +390,10 @@ describe('ClassificationService', () => {
         confidence: 0.95,
       });
 
-      const result = await service.classifyDocument('DEED...', MOCK_SERVICE_ID);
+      const result = await service.classifyDocument(
+        'This document is a Deed of Absolute Sale signed by the parties.',
+        MOCK_SERVICE_ID,
+      );
       expect(result?.requirementId).toBe(MOCK_REQ_ID_1);
     });
 
@@ -193,7 +414,10 @@ describe('ClassificationService', () => {
         confidence: 0.95,
       });
 
-      const result = await service.classifyDocument('DEED...', MOCK_SERVICE_ID);
+      const result = await service.classifyDocument(
+        'This document is a Deed of Absolute Sale signed by the parties.',
+        MOCK_SERVICE_ID,
+      );
       expect(result?.requirementId).toBe(MOCK_REQ_ID_1);
     });
 
@@ -253,7 +477,7 @@ describe('ClassificationService', () => {
       const groups = await service.classifyMultiPageDocument(pageTexts, MOCK_SERVICE_ID);
 
       expect(groups).toHaveLength(2);
-      expect(groups[0]).toEqual({
+      expect(groups[0]).toEqual(expect.objectContaining({
         requirementId: MOCK_REQ_DOAS,
         requirementName: 'Deed of Absolute Sale',
         pages: [1, 2],
@@ -261,8 +485,8 @@ describe('ClassificationService', () => {
         confidenceTier: 'HIGH',
         resolutionMethod: 'EXACT_MATCH',
         requiresManualReview: false,
-      });
-      expect(groups[1]).toEqual({
+      }));
+      expect(groups[1]).toEqual(expect.objectContaining({
         requirementId: MOCK_REQ_RECEIPT,
         requirementName: 'Official Receipt',
         pages: [3],
@@ -270,7 +494,7 @@ describe('ClassificationService', () => {
         confidenceTier: 'HIGH',
         resolutionMethod: 'EXACT_MATCH',
         requiresManualReview: false,
-      });
+      }));
     });
 
     it('should consolidate multiple groups of the same requirement into one multi-page group', async () => {
@@ -294,8 +518,8 @@ describe('ClassificationService', () => {
       ]);
 
       const pageTexts = [
-        { pageNumber: 1, text: 'Page 1' },
-        { pageNumber: 2, text: 'Page 2' },
+        { pageNumber: 1, text: 'Deed of Absolute Sale page 1' },
+        { pageNumber: 2, text: 'Deed of Absolute Sale continuation page 2' },
       ];
 
       const groups = await service.classifyMultiPageDocument(pageTexts, MOCK_SERVICE_ID);
@@ -305,6 +529,52 @@ describe('ClassificationService', () => {
       expect(groups[0].requirementId).toBe(MOCK_REQ_DOAS);
       expect(groups[0].requirementName).toBe('Deed of Absolute Sale');
       expect(groups[0].pages).toEqual([1, 2]);
+    });
+
+    it('should keep noncontiguous groups of the same requirement separate', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_DOAS,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_RECEIPT,
+            requirementCode: 'TTR-REQ-015',
+            name: 'Official Receipt',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      mockBedrockService.classifyMultiPageDocument.mockResolvedValueOnce([
+        { requirementName: 'Deed of Absolute Sale', pages: [1], confidence: 0.95 },
+        { requirementName: 'Official Receipt', pages: [2], confidence: 0.92 },
+        { requirementName: 'Deed of Absolute Sale', pages: [3], confidence: 0.94 },
+      ]);
+
+      const groups = await service.classifyMultiPageDocument(
+        [
+          { pageNumber: 1, text: 'Deed of Absolute Sale' },
+          { pageNumber: 2, text: 'Official Receipt' },
+          { pageNumber: 3, text: 'Deed of Absolute Sale continuation' },
+        ],
+        MOCK_SERVICE_ID,
+      );
+
+      expect(groups.map((group) => group.requirementId)).toEqual([
+        MOCK_REQ_DOAS,
+        MOCK_REQ_RECEIPT,
+        MOCK_REQ_DOAS,
+      ]);
+      expect(groups.map((group) => group.pages)).toEqual([[1], [2], [3]]);
     });
 
     it('should fallback to continuation heuristics when page 2 acknowledgment is unclassified', async () => {
@@ -344,6 +614,36 @@ describe('ClassificationService', () => {
       expect(groups[0].requirementId).toBe(MOCK_REQ_DOAS);
       expect(groups[0].requirementName).toBe('Deed of Absolute Sale');
       expect(groups[0].pages).toEqual([1, 2]);
+    });
+
+    it('does not retry page-by-page after a deterministic Bedrock validation error', async () => {
+      mockServiceChecklistRepo.find.mockResolvedValueOnce([
+        {
+          serviceId: MOCK_SERVICE_ID,
+          requirement: {
+            id: MOCK_REQ_DOAS,
+            requirementCode: 'TTR-REQ-003',
+            name: 'Deed of Absolute Sale',
+            type: 'DOCUMENT',
+            isActive: true,
+          },
+        },
+      ]);
+      const validationError = Object.assign(new Error('Malformed input request'), {
+        name: 'ValidationException',
+        $metadata: { httpStatusCode: 400 },
+      });
+      mockBedrockService.classifyMultiPageDocument.mockRejectedValueOnce(validationError);
+
+      const pageTexts = [
+        { pageNumber: 1, text: 'DEED OF ABSOLUTE SALE' },
+        { pageNumber: 2, text: 'ACKNOWLEDGMENT' },
+      ];
+
+      await expect(
+        service.classifyMultiPageDocument(pageTexts, MOCK_SERVICE_ID),
+      ).rejects.toBe(validationError);
+      expect(mockBedrockService.classifyDocument).not.toHaveBeenCalled();
     });
   });
 
@@ -416,6 +716,38 @@ describe('ClassificationService', () => {
       const res = service.resolveRequirement('Random Unrelated Document', nameToIdMap, candidates);
       expect(res.id).toBeNull();
       expect(res.method).toBe('UNRESOLVED');
+    });
+
+    it('should not resolve an internal-looking requirement code', () => {
+      const res = service.resolveRequirement('TTR-REQ-003', nameToIdMap, candidates);
+      expect(res.id).toBeNull();
+      expect(res.method).toBe('UNRESOLVED');
+    });
+
+    it('should resolve punctuation and whitespace variants by normalized name', () => {
+      const res = service.resolveRequirement(
+        '  deed-of-absolute-sale   (NOTARIZED) (CONSULARIZED/APOSTILLED IF EXECUTED ABROAD)  ',
+        nameToIdMap,
+        candidates,
+      );
+      expect(res.id).toBe(doasReqId);
+      expect(res.method).toBe('EXACT_MATCH');
+    });
+
+    it('should treat duplicate normalized names as ambiguous', () => {
+      const duplicateName = 'Transfer Certificate of Title';
+      const duplicateCandidates = [
+        { id: titleReqId, name: duplicateName },
+        { id: doasReqId, name: 'transfer certificate-of-title' },
+      ];
+      const ambiguous = new Set(['transfer certificate of title']);
+      const res = service.resolveRequirement(
+        duplicateName,
+        new Map(),
+        duplicateCandidates,
+        ambiguous,
+      );
+      expect(res).toEqual({ id: null, method: 'UNRESOLVED' });
     });
   });
 });

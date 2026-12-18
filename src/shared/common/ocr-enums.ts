@@ -24,6 +24,7 @@ export enum OCRHistoryStatus {
 /** Audit Trail action values for OCR operations. */
 export enum OCRAuditAction {
   EXTRACTION_COMPLETED = 'OCR Extraction Completed',
+  PROCESSING_FAILED = 'OCR Processing Failed',
   UPLOAD_PROCESSED = 'OCR Upload Processed',
   VALUE_UPDATED = 'OCR Value Updated',
   DOCUMENT_NOT_READABLE = 'OCR Document Not Readable',
@@ -39,10 +40,25 @@ export enum OCRFailureReason {
   ENCRYPTED_FILE = 'Encrypted File',
   UNSUPPORTED_CONTENT = 'Unsupported Readable Content',
   TEXT_EXTRACTION_FAILED = 'OCR Service Unable to Extract Text',
+  PAGE_LIMIT_EXCEEDED = 'Document Page Limit Exceeded',
+}
+
+/** Stable reason codes returned by the OCR status API. */
+export enum OCRReasonCode {
+  BLANK_DOCUMENT = 'BLANK_DOCUMENT',
+  CORRUPTED_FILE = 'CORRUPTED_FILE',
+  PASSWORD_PROTECTED = 'PASSWORD_PROTECTED',
+  ENCRYPTED_FILE = 'ENCRYPTED_FILE',
+  UNSUPPORTED_CONTENT = 'UNSUPPORTED_CONTENT',
+  UNREADABLE_SCAN = 'UNREADABLE_SCAN',
+  TEXT_EXTRACTION_FAILED = 'TEXT_EXTRACTION_FAILED',
+  OCR_SERVICE_UNAVAILABLE = 'OCR_SERVICE_UNAVAILABLE',
+  PAGE_LIMIT_EXCEEDED = 'PAGE_LIMIT_EXCEEDED',
 }
 
 /** The module name used in Audit Trail entries. */
 export const OCR_MODULE_NAME = 'OCR Processing';
+export const OCR_PROCESSING_FAILURE_PREFIX = 'OCR_PROCESSING_FAILED:';
 
 /** BullMQ queue names. */
 export const OCR_PROCESSING_QUEUE = 'ocr-processing';

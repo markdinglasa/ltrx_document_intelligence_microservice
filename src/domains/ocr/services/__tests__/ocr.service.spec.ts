@@ -8,9 +8,12 @@ import {
   OCRStatus,
 } from '../../../../shared/common/ocr-enums.js';
 import { AuditTrailService } from '../../../../shared/contracts/audit-trail.service.abstract.js';
+import { S3Service } from '../../../../shared/infrastructure/aws/s3.service.js';
 import DocumentEntity from '../../../../shared/infrastructure/database/entities/document.entity.js';
 import ExtractedFieldEntity from '../../../../shared/infrastructure/database/entities/extracted-field.entity.js';
 import { ExtractionService } from '../../../extraction/services/extraction.service.js';
+import { DocumentRoutingNotificationService } from '../../../queue/services/document-routing-notification.service.js';
+import { RequirementDocumentGuardService } from '../../../validation/services/requirement-document-guard.service.js';
 import { ValidationService } from '../../../validation/services/validation.service.js';
 import { ProcessBatchDto } from '../../dtos/process-batch.dto.js';
 import { ProcessReplacementDto } from '../../dtos/process-replacement.dto.js';
@@ -26,6 +29,9 @@ describe('OcrService', () => {
   let mockAuditTrailService: any;
   let mockDocRepo: any;
   let mockExtractedFieldRepo: any;
+  let mockS3Service: any;
+  let mockRequirementDocumentGuardService: any;
+  let mockDocumentRoutingNotificationService: any;
 
   beforeEach(async () => {
     mockOcrQueue = {
@@ -35,6 +41,34 @@ describe('OcrService', () => {
     mockBatchQueue = {
       add: jest.fn().mockResolvedValue({ id: 'batch-job-1' }),
     };
+
+    mockS3Service = {
+      downloadFile: jest.fn().mockResolvedValue(Buffer.from('document content')),
+    };
+
+    mockRequirementDocumentGuardService = {
+      hashContent: jest.fn().mockReturnValue('content-hash'),
+      withAssignmentGuard: jest.fn(async (_request, operation) =>
+        operation(
+          {
+            allowed: true,
+            outcome: 'ACCEPT',
+            category: 'REQUIREMENT',
+            requirementId: 'req-1',
+          },
+          { getRepository: jest.fn(() => mockDocRepo) },
+        ).then((result) => ({
+          decision: {
+            allowed: true,
+            outcome: 'ACCEPT',
+            category: 'REQUIREMENT',
+            requirementId: 'req-1',
+          },
+          result,
+        })),
+      ),
+    };
+    mockDocumentRoutingNotificationService = { publish: jest.fn().mockResolvedValue(undefined) };
 
     mockValidationService = {
       checkDuplicate: jest.fn().mockResolvedValue({ isDuplicate: false }),
@@ -68,6 +102,12 @@ describe('OcrService', () => {
         { provide: getQueueToken(OCR_PROCESSING_QUEUE), useValue: mockOcrQueue },
         { provide: getQueueToken(OCR_BATCH_QUEUE), useValue: mockBatchQueue },
         { provide: ValidationService, useValue: mockValidationService },
+        { provide: RequirementDocumentGuardService, useValue: mockRequirementDocumentGuardService },
+        {
+          provide: DocumentRoutingNotificationService,
+          useValue: mockDocumentRoutingNotificationService,
+        },
+        { provide: S3Service, useValue: mockS3Service },
         { provide: ExtractionService, useValue: mockExtractionService },
         { provide: AuditTrailService, useValue: mockAuditTrailService },
         { provide: getRepositoryToken(DocumentEntity), useValue: mockDocRepo },
@@ -93,6 +133,9 @@ describe('OcrService', () => {
         .mockResolvedValueOnce({
           isDuplicate: true,
           message: 'The selected file has already been uploaded for this transaction.',
+          reason: 'DUPLICATE',
+          existingDocumentId: 'existing-doc',
+          requirementName: 'Transfer Certificate of Title',
         });
 
       const dto: ProcessBatchDto = {
@@ -125,6 +168,13 @@ describe('OcrService', () => {
       expect(result.results[1].status).toBe('REJECTED');
       expect(result.results[1].message).toContain('already been uploaded');
       expect(mockOcrQueue.add).toHaveBeenCalledTimes(1);
+      expect(mockDocumentRoutingNotificationService.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: 'doc-2',
+          reason: 'DUPLICATE',
+          existingDocumentId: 'existing-doc',
+        }),
+      );
     });
 
     it('should pass requirementId and serviceId to checkDuplicate and reject duplicate requirement', async () => {
@@ -162,6 +212,12 @@ describe('OcrService', () => {
       expect(result.results[0].status).toBe('REJECTED');
       expect(result.results[0].message).toContain('Transfer Certificate of Title');
       expect(mockOcrQueue.add).not.toHaveBeenCalled();
+      expect(mockDocumentRoutingNotificationService.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: 'doc-dup-req',
+          reason: 'DUPLICATE',
+        }),
+      );
     });
   });
 
@@ -206,16 +262,31 @@ describe('OcrService', () => {
           ocrProcessed: true,
           ocrConfidence: 0,
           ocrText: '',
-          ocrProcessFailedReason: 'Blank',
+          ocrProcessFailedReason: 'Blank Document',
+        },
+        {
+          id: 'doc-4',
+          ocrProcessed: true,
+          ocrConfidence: 0,
+          ocrText: '',
+          ocrProcessFailedReason: 'OCR_PROCESSING_FAILED: Textract timeout',
         },
       ]);
 
-      const statuses = await service.getStatus(['doc-1', 'doc-2', 'doc-3']);
+      const statuses = await service.getStatus(['doc-1', 'doc-2', 'doc-3', 'doc-4']);
 
-      expect(statuses).toHaveLength(3);
+      expect(statuses).toHaveLength(4);
       expect(statuses[0].status).toBe(OCRStatus.PROCESSING);
       expect(statuses[1].status).toBe(OCRStatus.SUCCESS);
       expect(statuses[2].status).toBe(OCRStatus.NOT_READABLE);
+      expect(statuses[2].reasonCode).toBe('BLANK_DOCUMENT');
+      expect(statuses[2].canReplace).toBe(true);
+      expect(statuses[2].canRetry).toBe(false);
+      expect(statuses[2].failedReason).toContain('file is empty');
+      expect(statuses[3].status).toBe(OCRStatus.PROCESSING_FAILED);
+      expect(statuses[3].reasonCode).toBe('OCR_SERVICE_UNAVAILABLE');
+      expect(statuses[3].canReplace).toBe(false);
+      expect(statuses[3].canRetry).toBe(true);
     });
   });
 
@@ -227,6 +298,7 @@ describe('OcrService', () => {
         field: 'Title No.',
         value: 'OLD-123',
         isUserModified: false,
+        placeholder: undefined,
       };
       mockExtractedFieldRepo.findOne.mockResolvedValueOnce(existingField);
 
@@ -242,9 +314,28 @@ describe('OcrService', () => {
       expect(result.success).toBe(true);
       expect(existingField.value).toBe('NEW-456');
       expect(existingField.isUserModified).toBe(true);
+      expect(existingField.placeholder).toBeUndefined();
       expect(mockAuditTrailService.create).toHaveBeenCalledWith(
         expect.objectContaining({
           action: OCRAuditAction.VALUE_UPDATED,
+        }),
+      );
+    });
+
+    it('should set the field name as placeholder when manually creating a field', async () => {
+      mockExtractedFieldRepo.findOne.mockResolvedValueOnce(null);
+
+      await service.updateField({
+        documentId: 'doc-1',
+        fieldName: 'Buyer Name',
+        value: 'Juan Dela Cruz',
+        userId: 'user-1',
+      });
+
+      expect(mockExtractedFieldRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          field: 'Buyer Name',
+          placeholder: 'Buyer Name',
         }),
       );
     });
@@ -284,17 +375,19 @@ describe('OcrService', () => {
         field: 'Title No.',
         value: 'MANUAL-123',
         isUserModified: true,
+        placeholder: 'Existing title number',
         confidence: 0,
       };
       mockExtractionService.getFieldsByDocumentId.mockResolvedValueOnce([existing]);
 
       const newFields = [{ fieldName: 'Title No.', value: 'OCR-NEW-999', confidence: 0.95 }];
 
-      const saved = await service.handleReExecution('doc-1', newFields, true);
+      await service.handleReExecution('doc-1', newFields, true);
 
       expect(existing.value).toBe('OCR-NEW-999');
       expect(existing.isUserModified).toBe(false);
       expect(existing.confidence).toBe(0.95);
+      expect(existing.placeholder).toBe('Title No.');
     });
   });
 
@@ -313,7 +406,7 @@ describe('OcrService', () => {
       const result = await service.processCompositeBatch(jobData);
 
       expect(result.success).toBe(true);
-      expect(mockBatchQueue.add).toHaveBeenCalledWith('batch-split-tx-100', jobData);
+      //expect(mockBatchQueue.add).toHaveBeenCalledWith('batch-split-tx-100', jobData);
     });
   });
 

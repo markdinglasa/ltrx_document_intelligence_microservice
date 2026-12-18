@@ -1,0 +1,66 @@
+kind: pipeline
+type: docker
+name: k8s-deploy
+
+# K8s deployment — document int (Strangler Fig host)
+# Trigger: k8s-deployment branch
+# Builds landtrax-document-int image, pushes to the registry, then updates
+# kubemanifest/applications/monolith/deployment.yaml via GitOps (Argo CD picks it up).
+
+trigger:
+  branch:
+    - phase2-sprint2-prod
+  event:
+    - push
+    - custom
+
+steps:
+  - name: unit-tests
+    image: node:22-alpine
+    commands:
+      - npm ci
+      - npm run test
+
+  - name: verify-webhook
+    image: alpine:3.22
+    commands:
+      - echo "GitHub successfully triggered Drone (k8s-deployment)"
+      - echo "Building commit ${DRONE_COMMIT_SHA:0:8}"
+
+  - name: build-and-push-image
+    image: plugins/docker
+    privileged: true
+    settings:
+      registry: 15.235.164.67:5000
+      repo: 15.235.164.67:5000/landtrax-ocr-ms
+      dockerfile: Dockerfile
+      context: .
+      tags:
+        - ${DRONE_COMMIT_SHA:0:8}
+      build_args:
+        - GIT_COMMIT_SHA=${DRONE_COMMIT_SHA:0:8}
+      insecure: true
+
+  - name: update-gitops-manifest
+    image: alpine:3.22
+    environment:
+      GITOPS_TOKEN:
+        from_secret: gitops_token
+    commands:
+      - apk add --no-cache git
+      - export IMAGE_TAG=${DRONE_COMMIT_SHA:0:8}
+      - printf "machine github.com\nlogin x-access-token\npassword %s\n" "$GITOPS_TOKEN" > /root/.netrc
+      - chmod 600 /root/.netrc
+      - git clone --branch main https://github.com/jnoval/kubemanifest.git /tmp/kubemanifest
+      - cd /tmp/kubemanifest
+      - 'sed -i "s#image: 15.235.164.67:5000/landtrax-ocr-ms:.*#image: 15.235.164.67:5000/landtrax-ocr-ms:$IMAGE_TAG#" applications/landtrax-ocr-ms/deployment.yaml'
+      - |
+        if git diff --quiet -- applications/landtrax-ocr-ms/deployment.yaml; then
+          echo "Manifest already references image tag $IMAGE_TAG"
+          exit 0
+        fi
+      - git config user.name "Drone CI"
+      - git config user.email "drone-ci@local.test"
+      - git add applications/landtrax-ocr-ms/deployment.yaml
+      - git commit -m "Deploy landtrax-ocr-ms $IMAGE_TAG"
+      - git push origin main

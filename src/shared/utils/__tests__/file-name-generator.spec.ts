@@ -75,4 +75,18 @@ describe('generateFileNameFromFormat', () => {
     expect(result).toContain('046-20260001');
     expect(result.endsWith('.pdf')).toBe(true);
   });
+
+  it('should cap excessively long filenames to 150 characters before appending UUID and extension', () => {
+    const veryLongRequirementName = 'a'.repeat(200);
+    const result = generateFileNameFromFormat(
+      '{document name}',
+      { documentName: veryLongRequirementName },
+      'test.pdf',
+    );
+
+    // 150 chars base + 1 underscore + 8 uuid + 4 extension (.pdf) = 163 chars total
+    expect(result.length).toBe(163);
+    expect(result.startsWith('a'.repeat(150))).toBe(true);
+    expect(result.endsWith('.pdf')).toBe(true);
+  });
 });

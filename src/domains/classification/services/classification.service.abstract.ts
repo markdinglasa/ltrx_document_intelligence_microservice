@@ -1,12 +1,23 @@
 export enum ClassificationResolutionMethod {
   EXACT_MATCH = 'EXACT_MATCH',
-  CODE_MATCH = 'CODE_MATCH',
   SLASH_COMPONENT = 'SLASH_COMPONENT',
-  SUBSTRING_MATCH = 'SUBSTRING_MATCH',
   ALIAS_MATCH = 'ALIAS_MATCH',
   TOKEN_OVERLAP = 'TOKEN_OVERLAP',
   UNRESOLVED = 'UNRESOLVED',
 }
+
+export enum ClassificationReviewReason {
+  LOW_OCR_QUALITY = 'LOW_OCR_QUALITY',
+  WEAK_ID_EVIDENCE = 'WEAK_ID_EVIDENCE',
+  PARTY_IDENTITY_UNVERIFIED = 'PARTY_IDENTITY_UNVERIFIED',
+  UNRESOLVED_REQUIREMENT = 'UNRESOLVED_REQUIREMENT',
+  LOW_MODEL_CONFIDENCE = 'LOW_MODEL_CONFIDENCE',
+}
+
+export type ClassificationEvidenceCategory =
+  | 'GOVERNMENT_ID'
+  | 'REQUIREMENT_TEXT'
+  | 'NONE';
 
 export interface ClassificationResult {
   requirementId: string | null;
@@ -15,6 +26,10 @@ export interface ClassificationResult {
   confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
   resolutionMethod?: ClassificationResolutionMethod | string;
   requiresManualReview?: boolean;
+  reviewReason?: string;
+  evidenceCategory?: ClassificationEvidenceCategory;
+  qualityScore?: number;
+  evidenceScore?: number;
 }
 
 export interface MultiPageClassificationGroup {
@@ -25,6 +40,10 @@ export interface MultiPageClassificationGroup {
   confidenceTier?: 'HIGH' | 'MEDIUM' | 'LOW';
   resolutionMethod?: ClassificationResolutionMethod | string;
   requiresManualReview?: boolean;
+  reviewReason?: string;
+  evidenceCategory?: ClassificationEvidenceCategory;
+  qualityScore?: number;
+  evidenceScore?: number;
 }
 
 export interface ClassificationContext {
@@ -32,12 +51,13 @@ export interface ClassificationContext {
   sellerName?: string;
   applicantName?: string;
   transactionNumber?: string;
+  ocrConfidence?: number;
+  fileName?: string;
 }
 
 export interface RequirementCandidate {
   id: string;
   name: string;
-  code?: string;
   prompt?: string;
   description?: string;
 }
@@ -57,4 +77,3 @@ export abstract class IClassificationService {
     context?: ClassificationContext,
   ): Promise<MultiPageClassificationGroup[]>;
 }
-

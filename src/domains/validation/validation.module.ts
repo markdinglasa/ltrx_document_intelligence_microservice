@@ -5,6 +5,7 @@ import RequirementEntity from '../../shared/infrastructure/database/entities/req
 import RequirementMappingEntity from '../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
 import { IValidationService } from './services/validation.service.abstract.js';
 import { ValidationService } from './services/validation.service.js';
+import { RequirementDocumentGuardService } from './services/requirement-document-guard.service.js';
 
 @Module({
   imports: [
@@ -17,7 +18,8 @@ import { ValidationService } from './services/validation.service.js';
   providers: [
     { provide: IValidationService, useClass: ValidationService },
     ValidationService,
+    RequirementDocumentGuardService,
   ],
-  exports: [IValidationService, ValidationService],
+  exports: [IValidationService, ValidationService, RequirementDocumentGuardService],
 })
 export class ValidationModule {}

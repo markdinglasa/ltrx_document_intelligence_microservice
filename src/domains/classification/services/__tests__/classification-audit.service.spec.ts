@@ -39,6 +39,8 @@ describe('ClassificationAuditService', () => {
       requirementName: 'Transfer Certificate of Title',
       confidence: 0.95,
       resolutionMethod: 'SLASH_COMPONENT',
+      evidenceCategory: 'GOVERNMENT_ID',
+      preprocessingApplied: true,
       wasRerouted: false,
     });
 
@@ -53,6 +55,8 @@ describe('ClassificationAuditService', () => {
         confidence: 0.95,
         confidenceTier: 'HIGH',
         resolutionMethod: 'SLASH_COMPONENT',
+        evidenceCategory: 'GOVERNMENT_ID',
+        preprocessingApplied: true,
         wasRerouted: false,
         requiresManualReview: false,
       }),

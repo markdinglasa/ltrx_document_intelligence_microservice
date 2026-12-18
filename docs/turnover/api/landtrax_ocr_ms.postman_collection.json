@@ -1,0 +1,233 @@
+{
+  "info": {
+    "_postman_id": "7b0d71a1-341e-4504-9a84-95493c83401b",
+    "name": "LandTrax Document Intelligence Microservice (OCR)",
+    "description": "Production Postman Collection for testing and integrating with the LandTrax OCR Microservice directly or via API Gateway.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "ocrBaseUrl",
+      "value": "http://localhost:5006",
+      "type": "string"
+    },
+    {
+      "key": "gatewayBaseUrl",
+      "value": "http://localhost:3000",
+      "type": "string"
+    },
+    {
+      "key": "transactionId",
+      "value": "TRX-2026-TEST-001",
+      "type": "string"
+    },
+    {
+      "key": "documentId",
+      "value": "00000000-0000-0000-0000-000000000001",
+      "type": "string"
+    },
+    {
+      "key": "requirementId",
+      "value": "11111111-1111-1111-1111-111111111111",
+      "type": "string"
+    },
+    {
+      "key": "userId",
+      "value": "USR-DEV-001",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Health & Readiness",
+      "item": [
+        {
+          "name": "Check Microservice Online Status (Comprehensive)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/is-online",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "is-online"]
+            },
+            "description": "Validates connectivity to AWS Textract, AWS Bedrock, MSSQL Database, and BullMQ Redis."
+          }
+        },
+        {
+          "name": "Gateway Proxy Online Probe",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{gatewayBaseUrl}}/api/document-int/is-online",
+              "host": ["{{gatewayBaseUrl}}"],
+              "path": ["api", "document-int", "is-online"]
+            },
+            "description": "Tests online probe via API Gateway proxy with graceful offline fallback."
+          }
+        },
+        {
+          "name": "Container Liveness Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/health",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "health"]
+            }
+          }
+        },
+        {
+          "name": "Test OCR Diagnostics",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/test-ocr",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "test-ocr"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Ingestion & Pipelines",
+      "item": [
+        {
+          "name": "Submit Discrete Document Batch",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transactionId\": \"{{transactionId}}\",\n  \"userId\": \"{{userId}}\",\n  \"serviceId\": null,\n  \"documents\": [\n    {\n      \"documentId\": \"{{documentId}}\",\n      \"s3Key\": \"transactions/sample-tct.pdf\",\n      \"fileName\": \"sample-tct.pdf\",\n      \"fileSize\": 1024000,\n      \"fileType\": \"application/pdf\",\n      \"requirementId\": \"{{requirementId}}\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/batch",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "batch"]
+            }
+          }
+        },
+        {
+          "name": "Submit Composite Multi-Page Batch",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transactionId\": \"{{transactionId}}\",\n  \"userId\": \"{{userId}}\",\n  \"files\": [\n    {\n      \"s3Key\": \"transactions/composite-bundle.pdf\",\n      \"fileName\": \"composite-bundle.pdf\",\n      \"fileSize\": 5242880,\n      \"fileType\": \"application/pdf\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/composite",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "composite"]
+            }
+          }
+        },
+        {
+          "name": "Submit Single Document Replacement",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"documentId\": \"{{documentId}}\",\n  \"requirementId\": \"{{requirementId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"userId\": \"{{userId}}\",\n  \"s3Key\": \"transactions/replacement-title.pdf\",\n  \"fileName\": \"replacement-title.pdf\",\n  \"fileSize\": 1540000,\n  \"fileType\": \"application/pdf\"\n}"
+            },
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/replacement",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "replacement"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Status & Field Operations",
+      "item": [
+        {
+          "name": "Poll Document OCR Status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/status?documentIds={{documentId}}",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "status"],
+              "query": [
+                {
+                  "key": "documentIds",
+                  "value": "{{documentId}}"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Extracted Fields",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/fields/{{documentId}}",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "fields", "{{documentId}}"]
+            }
+          }
+        },
+        {
+          "name": "Update Extracted Field (User Manual Edit)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"documentId\": \"{{documentId}}\",\n  \"fieldName\": \"Title Number\",\n  \"value\": \"T-987654\",\n  \"userId\": \"{{userId}}\"\n}"
+            },
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/fields",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "fields"]
+            }
+          }
+        },
+        {
+          "name": "Remove Document OCR Data",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{ocrBaseUrl}}/api/document-int/document/{{documentId}}",
+              "host": ["{{ocrBaseUrl}}"],
+              "path": ["api", "document-int", "document", "{{documentId}}"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

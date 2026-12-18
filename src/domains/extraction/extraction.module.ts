@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import ExtractedFieldEntity from '../../shared/infrastructure/database/entities/extracted-field.entity.js';
 import RequirementEntity from '../../shared/infrastructure/database/entities/requirement.entity.js';
 import RequirementMappingEntity from '../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
+import ServiceChecklistEntity from '../../shared/infrastructure/database/entities/service-checklist.entity.js';
 import { IExtractionService } from './services/extraction.service.abstract.js';
 import { ExtractionService } from './services/extraction.service.js';
 
@@ -12,6 +13,7 @@ import { ExtractionService } from './services/extraction.service.js';
       ExtractedFieldEntity,
       RequirementMappingEntity,
       RequirementEntity,
+      ServiceChecklistEntity,
     ]),
   ],
   providers: [

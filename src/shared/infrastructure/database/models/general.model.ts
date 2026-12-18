@@ -34,9 +34,9 @@ export enum Entities {
   // Reference Service
   REQUIREMENT_MAPPING = 'RequirementMapping',
   REQUIREMENT = 'Requirement',
-  
+
   LANDTRAX_ADDRESS = 'LandtraxAddress',
-  REGISTRY_OF_DEED = 'RegistryOfDeed',
+  LOCATION = 'Location',
   FAQ = 'FAQ',
 
   SERVICE = 'Service',
@@ -45,7 +45,7 @@ export enum Entities {
   STAGING_STATUS_FINDING = 'StagingStatusFinding',
   STAGING = 'Staging',
   CATEGORY = 'Category',
-  COURIER_PROVIDER='CourierProvider',
+  COURIER_PROVIDER = 'CourierProvider',
 
   // Transaction Service
   TRANSACTION = 'Transaction',
@@ -73,7 +73,7 @@ export enum Entities {
   NOTIFICATION = 'Notification',
   AUDIT_TRAIL = 'AuditTrail',
   WIDGET = 'Widget',
- 
+
   EMAIL_TEMPLATE = 'EmailTemplate',
   EMAIL_TEMPLATE_COLOR = 'EmailTemplateColor',
   EMAIL_TEMPLATE_RECIPIENT = 'EmailTemplateRecipient',

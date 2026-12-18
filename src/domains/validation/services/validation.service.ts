@@ -1,12 +1,11 @@
-import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { IsNull, Repository } from 'typeorm';
 import { OCRFailureReason } from '../../../shared/common/ocr-enums.js';
 import DocumentEntity from '../../../shared/infrastructure/database/entities/document.entity.js';
-import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
 import RequirementMappingEntity from '../../../shared/infrastructure/database/entities/requirement-mapping.entity.js';
-import { IsNull, Repository } from 'typeorm';
-import { isValidGuid, sanitizeGuid } from '../../../shared/utils/guid.util.js';
+import RequirementEntity from '../../../shared/infrastructure/database/entities/requirement.entity.js';
+import { sanitizeGuid } from '../../../shared/utils/guid.util.js';
 import { IValidationService } from './validation.service.abstract.js';
 
 /**
@@ -16,15 +15,15 @@ import { IValidationService } from './validation.service.abstract.js';
 export function normalizeFileName(fileName: string): string {
   if (!fileName) return '';
   const lastDot = fileName.lastIndexOf('.');
-  const ext = lastDot !== -1 ? fileName.substring(lastDot).toLowerCase() : '';
-  let base = lastDot !== -1 ? fileName.substring(0, lastDot) : fileName;
+  const ext = lastDot === -1 ? '' : fileName.substring(lastDot).toLowerCase();
+  let base = lastDot === -1 ? fileName : fileName.substring(0, lastDot);
 
   // Strip random hex suffixes like _2ac74bb4 or -d6a810a4 (8 to 32 hex chars)
   base = base.replace(/[_-][a-f0-9]{8,32}$/i, '');
   // Strip timestamps like _1725559404388 or _20260905_180311
   base = base.replace(/[_-]\d{10,14}$/i, '');
   // Strip copy indicators like " (1)", "_copy", " - Copy"
-  base = base.replace(/\s*\(\d+\)$/i, '');
+  base = base.replace(/ \(\d+\)$/, '').replace(/\(\d+\)$/, '');
   base = base.replace(/[_-]?copy$/i, '');
 
   return base.trim().toLowerCase() + ext;
@@ -71,33 +70,9 @@ export class ValidationService extends IValidationService {
         return { valid: false, message: 'Requirement not found' };
       }
 
-      // 1. Validate max file count
-      if (requirement.maxFiles && (transactionServiceId || transactionId)) {
-        const whereClause: any = {
-          requirementId: requirement.id,
-          deletedDate: IsNull(),
-        };
-        const sanitizedTxSrvId = sanitizeGuid(transactionServiceId);
-        const sanitizedTxId = sanitizeGuid(transactionId);
-        if (sanitizedTxSrvId) {
-          whereClause.transactionServiceId = sanitizedTxSrvId;
-        } else if (sanitizedTxId) {
-          whereClause.transactionId = sanitizedTxId;
-        }
+      // Assignment capacity is enforced by RequirementDocumentGuardService.
 
-        const existingCount = await this.documentRepository.count({
-          where: whereClause,
-        });
-        const totalAfterUpload = existingCount + incomingFileCount;
-        if (totalAfterUpload > requirement.maxFiles) {
-          return {
-            valid: false,
-            message: `Upload would exceed the maximum of ${requirement.maxFiles} file(s). Currently ${existingCount} file(s), attempting to add ${incomingFileCount}.`,
-          };
-        }
-      }
-
-      // 2. Validate max file size (MB converted to bytes)
+      // Validate max file size (MB converted to bytes)
       if (requirement.maxFileSize) {
         const maxSizeBytes = Number(requirement.maxFileSize) * 1024 * 1024;
         if (fileSize > maxSizeBytes) {
@@ -155,17 +130,23 @@ export class ValidationService extends IValidationService {
         where: { id: sanitizedReqId, deletedDate: IsNull() },
       });
 
-      if (!requirement || !requirement.acceptedGovernmentIds) {
+      if (!requirement?.acceptedGovernmentIds) {
         return { valid: true };
       }
 
       const allowedIds = new Set(
-        requirement.acceptedGovernmentIds
-          .split(',')
-          .map((id) => id.trim().toLowerCase().replace(/[\s_-]+/g, '')),
+        requirement.acceptedGovernmentIds.split(',').map((id) =>
+          id
+            .trim()
+            .toLowerCase()
+            .replace(/[\s_-]+/g, ''),
+        ),
       );
 
-      const normalizedDetected = detectedIdType.trim().toLowerCase().replace(/[\s_-]+/g, '');
+      const normalizedDetected = detectedIdType
+        .trim()
+        .toLowerCase()
+        .replace(/[\s_-]+/g, '');
 
       if (!allowedIds.has(normalizedDetected)) {
         return {
@@ -191,12 +172,16 @@ export class ValidationService extends IValidationService {
     requirementId?: string | null,
     serviceId?: string | null,
     fileBuffer?: Buffer | null,
-  ): Promise<{ isDuplicate: boolean; message?: string }> {
+  ): Promise<{
+    isDuplicate: boolean;
+    reason?: 'DUPLICATE';
+    message?: string;
+    existingDocumentId?: string;
+    requirementId?: string | null;
+    requirementName?: string | null;
+  }> {
     try {
       const sanitizedTxId = sanitizeGuid(transactionId);
-      const sanitizedReqId = sanitizeGuid(requirementId);
-      const sanitizedServiceId = sanitizeGuid(serviceId);
-
       // 1a. Exact file duplicate check (FileName + FileSize) within transaction
       const exactWhere: any = {
         originalFileName: fileName,
@@ -212,10 +197,7 @@ export class ValidationService extends IValidationService {
       });
 
       if (existingDoc) {
-        return {
-          isDuplicate: true,
-          message: 'The selected file has already been uploaded for this transaction.',
-        };
+        return this.duplicateResult(existingDoc);
       }
 
       // 1b. Normalized file duplicate check:
@@ -236,70 +218,7 @@ export class ValidationService extends IValidationService {
 
       for (const doc of sameSizeDocs) {
         if (doc.originalFileName && normalizeFileName(doc.originalFileName) === targetNormalized) {
-          return {
-            isDuplicate: true,
-            message: 'The selected file has already been uploaded for this transaction.',
-          };
-        }
-      }
-
-      // 2. Requirement / Requirement-Mapping duplicate check within transaction
-      if (sanitizedReqId && sanitizedTxId) {
-        const existingReqDoc = await this.documentRepository.findOne({
-          where: {
-            transactionId: sanitizedTxId,
-            requirementId: sanitizedReqId,
-            deletedDate: IsNull(),
-          },
-        });
-
-        if (existingReqDoc) {
-          const req = await this.requirementRepository.findOne({
-            where: { id: sanitizedReqId, deletedDate: IsNull() },
-          });
-          const reqName = req?.name || 'specified';
-          return {
-            isDuplicate: true,
-            message: `The requirement '${reqName}' has already been processed for this transaction.`,
-          };
-        }
-
-        if (sanitizedServiceId) {
-          const mapping = await this.requirementMappingRepo.findOne({
-            where: [
-              { sourceRequirementId: sanitizedReqId, serviceId: sanitizedServiceId, deletedDate: IsNull() },
-              { targetRequirementId: sanitizedReqId, serviceId: sanitizedServiceId, deletedDate: IsNull() },
-            ],
-          });
-
-          if (mapping) {
-            const relatedReqId =
-              mapping.sourceRequirementId === sanitizedReqId
-                ? mapping.targetRequirementId
-                : mapping.sourceRequirementId;
-
-            const sanitizedRelatedReqId = sanitizeGuid(relatedReqId);
-            if (sanitizedRelatedReqId && sanitizedRelatedReqId !== sanitizedReqId) {
-              const existingMappedDoc = await this.documentRepository.findOne({
-                where: {
-                  transactionId: sanitizedTxId,
-                  requirementId: sanitizedRelatedReqId,
-                  deletedDate: IsNull(),
-                },
-              });
-
-              if (existingMappedDoc) {
-                const req = await this.requirementRepository.findOne({
-                  where: { id: sanitizedReqId, deletedDate: IsNull() },
-                });
-                const reqName = req?.name || 'specified';
-                return {
-                  isDuplicate: true,
-                  message: `The requirement '${reqName}' has already been processed for this transaction.`,
-                };
-              }
-            }
-          }
+          return this.duplicateResult(doc);
         }
       }
 
@@ -308,6 +227,35 @@ export class ValidationService extends IValidationService {
       this.logger.error(`Error checking duplicate: ${error.message}`, error.stack);
       throw error;
     }
+  }
+
+  private async duplicateResult(document: DocumentEntity): Promise<{
+    isDuplicate: true;
+    reason: 'DUPLICATE';
+    message: string;
+    existingDocumentId: string;
+    requirementId: string | null;
+    requirementName: string | null;
+  }> {
+    let requirementName: string | null = null;
+    if (document.requirementId) {
+      const requirement = await this.requirementRepository.findOne({
+        where: { id: document.requirementId, deletedDate: IsNull() },
+      });
+      requirementName = requirement?.name || null;
+    }
+
+    const message = requirementName
+      ? `The selected file is a duplicate of an existing '${requirementName}' document and was not added to the requirement.`
+      : 'The selected file has already been uploaded for this transaction.';
+    return {
+      isDuplicate: true,
+      reason: 'DUPLICATE',
+      message,
+      existingDocumentId: document.id,
+      requirementId: document.requirementId || null,
+      requirementName,
+    };
   }
 
   /** Supported extensions for OCR extraction */
@@ -340,14 +288,24 @@ export class ValidationService extends IValidationService {
         return { isReadable: false, failureReason: OCRFailureReason.UNSUPPORTED_CONTENT };
       }
 
-      if (fileType && !fileType.includes('pdf') && !fileType.includes('image') && !fileType.includes('octet-stream')) {
+      if (
+        fileType &&
+        !fileType.includes('pdf') &&
+        !fileType.includes('image') &&
+        !fileType.includes('octet-stream')
+      ) {
         return { isReadable: false, failureReason: OCRFailureReason.UNSUPPORTED_CONTENT };
       }
 
       if (ext === 'pdf') {
-        const checkLength = Math.min(fileBuffer.length, 4096);
-        const headerSlice = fileBuffer.toString('utf8', 0, checkLength);
-        if (headerSlice.includes('/Encrypt')) {
+        const header = fileBuffer.toString('latin1', 0, Math.min(fileBuffer.length, 5));
+        if (!header.startsWith('%PDF-')) {
+          return { isReadable: false, failureReason: OCRFailureReason.CORRUPTED_FILE };
+        }
+
+        // The encryption dictionary is not guaranteed to occur near the PDF header.
+        // latin1 preserves a one-byte-to-one-character mapping without decoding user data.
+        if (fileBuffer.toString('latin1').includes('/Encrypt')) {
           return { isReadable: false, failureReason: OCRFailureReason.PASSWORD_PROTECTED };
         }
       }
